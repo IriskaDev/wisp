@@ -1,0 +1,69 @@
+# 依赖
+node_modules/
+.pnp/
+.pnp.js
+
+# 构建产物
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# 日志
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# 环境与密钥
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+
+# 编辑器
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 运行时数据（本地记忆、实例状态等）
+data/
+runtime/
+*.db
+*.sqlite
+*.sqlite3
+
+# 验证证据（每次 verify 生成的临时产物，不进版本库）
+verify-evidence/
+
+# 验收探针（V8 反证的临时文件，正常应被脚本清理）
+src/__typecheck_probe.ts
+
+# 冒烟数据目录（含 kernel.lock / state.json —— 提交后会污染他人与 CI 的启动行为）
+.smoke-data/
+
+# 开发期截图等自动化产物（由 tests/desktop-smoke.mjs 每次运行生成）
+developer/
+
+# 反证脚本的 write-ahead 标记与互斥锁（A4-P1-5）
+# 若被 git add -A 提交，之后所有人的反证脚本都会因"发现残留标记"而永久拒绝运行
+*.mutation-in-progress
+tests/.mutation.lock
+tests/.mutation.lock.reclaim.*
+
+tmp/
+
+tmp-*.err
+tmp-*.log
+# 本地试玩与探针的运行产物
+.wisp-live/
+.wisp-probe/

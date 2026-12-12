@@ -1,0 +1,56 @@
+{
+  "name": "wisp-kernel",
+  "version": "0.2.0",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/IriskaDev/wisp.git"
+  },
+  "description": "wisp AI 实体陪伴运行时内核（独立 headless 进程）",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "main": "dist/main.js",
+  "bin": {
+    "wisp-kernel": "dist/main.js"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present && tsc && node scripts/copy-assets.mjs && node scripts/build-win32-acl-helper.mjs",
+    "build:watch": "tsc --watch",
+    "start": "node dist/main.js",
+    "dev": "node --experimental-strip-types src/main.ts",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "typecheck": "tsc --noEmit",
+    "typecheck:negative": "tsc -p tests/type-negative/tsconfig.json",
+    "verify": "node scripts/verify-skeleton.mjs",
+    "verify:step0": "npm run build && node tests/verify-step0.mjs --tier=all",
+    "test": "npm run build && node tests/verify-step0.mjs --tier=fast,core,desktop,live",
+    "demo": "npm run build && node scripts/demo-step0.mjs",
+    "ui": "npm run build && electron dist/desktop/main.js",
+    "ui:smoke": "npm run build && node tests/desktop-smoke.mjs",
+    "ui:e2e": "npm run build && node tests/desktop-ui-e2e.mjs",
+    "test:fast": "npm run build && node tests/verify-step0.mjs --tier=fast",
+    "test:core": "npm run build && node tests/verify-step0.mjs --tier=fast,core",
+    "test:desktop": "npm run build && node tests/verify-step0.mjs --tier=desktop",
+    "test:live": "npm run build && node tests/verify-step0.mjs --tier=live",
+    "test:mutation": "npm run build && node tests/verify-step0.mjs --tier=mutation",
+    "test:all": "npm run build && node tests/verify-step0.mjs --tier=all"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "electron": "^45.4.1",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@wisp/play-api": "*",
+    "@wisp/plugin-api": "*",
+    "@types/ws": "^8.18.2",
+    "ws": "^8.23.0"
+  }
+}
