@@ -1,8 +1,3 @@
-<!-- MODULE: development-workflow -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:00 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 开发流程
 
 > 本地开发环境搭建、日常开发循环、调试方式。
@@ -10,8 +5,6 @@
 ---
 
 ## 环境准备
-
-<!-- CONTENT_START: environment -->
 
 ### 前置要求
 
@@ -51,13 +44,9 @@ npm ls --depth=0
 
 表现为 `npm install` 显示 "up to date" 但 `node_modules/` 不存在或不含 typescript。
 
-<!-- CONTENT_END: environment -->
-
 ---
 
 ## 日常开发循环
-
-<!-- CONTENT_START: dev_cycle -->
 
 ### 常用命令
 
@@ -95,13 +84,9 @@ node tests/plugin-transport.mjs       # 单个
 node tests/provider-config-crud.mjs   # 单个
 ```
 
-<!-- CONTENT_END: dev_cycle -->
-
 ---
 
 ## 调试方式
-
-<!-- CONTENT_START: debugging -->
 
 ### 定位问题的顺序
 
@@ -142,13 +127,9 @@ Get-Process -Id <pid> -ErrorAction SilentlyContinue
 Remove-Item "$env:USERPROFILE\.wisp\kernel\kernel.lock"
 ```
 
-<!-- CONTENT_END: debugging -->
-
 ---
 
 ## 代码组织要求
-
-<!-- CONTENT_START: code_organization -->
 
 ### 新增模块的步骤
 
@@ -176,15 +157,3 @@ Remove-Item "$env:USERPROFILE\.wisp\kernel\kernel.lock"
 | 架构决策变化 | `docs/arch-final.md` |
 | 需求/验证点变化 | `REQUIREMENTS.md` |
 | 业务模块索引变化 | `.agent-workflow/modules/index.md` |
-
-<!-- CONTENT_END: code_organization -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts 段
-  - 检查文件: docs/DEVELOPMENT.md
-  - 检查文件: .nvmrc / engines 字段（本仓用 engines.node >= 24.0.0）
-  - 提取: 构建命令、测试命令、开发命令、环境变量
--->

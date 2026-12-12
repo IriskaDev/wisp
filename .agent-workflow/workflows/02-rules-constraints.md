@@ -1,8 +1,3 @@
-<!-- MODULE: rules-constraints -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 18:58 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 规则限制
 
 > 代码规范、Lint 规则、命名约定和禁止事项。
@@ -10,8 +5,6 @@
 ---
 
 ## 代码规范
-
-<!-- CONTENT_START: code_style -->
 
 ### 格式约定
 
@@ -56,13 +49,9 @@
  */
 ```
 
-<!-- CONTENT_END: code_style -->
-
 ---
 
 ## Lint 规则
-
-<!-- CONTENT_START: lint_rules -->
 
 **没有配置独立的 linter**（无 ESLint、无 Prettier）。代码质量由 TypeScript 严格模式保证。
 
@@ -89,13 +78,9 @@ npm run typecheck:negative  # 负例检查（tests/type-negative/）
 
 `typecheck:negative` 用 `@ts-expect-error` 断言「这些写法必须报错」，防止类型约束被无意放松。
 
-<!-- CONTENT_END: lint_rules -->
-
 ---
 
 ## 命名与路径约定
-
-<!-- CONTENT_START: naming_conventions -->
 
 ### 目录职责
 
@@ -128,13 +113,9 @@ npm run typecheck:negative  # 负例检查（tests/type-negative/）
   telemetry/     指标
 ```
 
-<!-- CONTENT_END: naming_conventions -->
-
 ---
 
 ## 禁止事项
-
-<!-- CONTENT_START: forbidden -->
 
 ### 架构级禁止
 
@@ -164,13 +145,9 @@ npm run typecheck:negative  # 负例检查（tests/type-negative/）
 | 2 | 新增测试不登记到 `SUITES`（导致永不执行） |
 | 3 | 在 PR 未合入时把任务标 `DONE` |
 
-<!-- CONTENT_END: forbidden -->
-
 ---
 
 ## 安全与密钥
-
-<!-- CONTENT_START: security -->
 
 | 项 | 规则 |
 |---|---|
@@ -185,15 +162,3 @@ npm run typecheck:negative  # 负例检查（tests/type-negative/）
 - 每角色一次性 token（control / plugin 各一套），不跨内核实例复用
 - 端点校验 `Origin`，拒绝浏览器来源
 - 角色隔离：plugin 连接不能调 control 方法，反之亦然
-
-<!-- CONTENT_END: security -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: tsconfig.json（严格选项）、.eslintrc*、.prettierrc*（本仓无）
-  - 检查文件: .gitattributes（本仓无，但 git 有 CRLF 警告）
-  - 提取: 缩进风格、引号风格、命名约定（从现有源码归纳）
-  - 检查: src/ 中是否有游戏库 import（应为 0）
--->

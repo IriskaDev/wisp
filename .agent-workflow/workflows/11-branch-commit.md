@@ -1,8 +1,3 @@
-<!-- MODULE: branch-commit -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:02 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 分支提交
 
 > 分支命名规范、Commit message 规范、提交前检查。
@@ -12,8 +7,6 @@
 ---
 
 ## 分支命名
-
-<!-- CONTENT_START: branch_naming -->
 
 ### 格式
 
@@ -63,13 +56,9 @@ docs/readme-index
 
 遵循上述格式。
 
-<!-- CONTENT_END: branch_naming -->
-
 ---
 
 ## Commit Message
-
-<!-- CONTENT_START: commit_message -->
 
 ### 格式
 
@@ -132,13 +121,9 @@ EOF
 )"
 ```
 
-<!-- CONTENT_END: commit_message -->
-
 ---
 
 ## 提交前检查
-
-<!-- CONTENT_START: pre_commit -->
 
 ### 必跑清单
 
@@ -170,13 +155,9 @@ npm test
 
 登记方式：在 `SUITES` 数组里加一行，含测试 ID 与文件名。
 
-<!-- CONTENT_END: pre_commit -->
-
 ---
 
 ## 提交与推送
-
-<!-- CONTENT_START: commit_push -->
 
 ### 基本流程
 
@@ -207,13 +188,9 @@ git push -u origin feat/plugin-host
 
 `main` 分支通过 GitHub Pull Request 合入，保证每笔合入经过本地检查与 GitHub Actions CI。
 
-<!-- CONTENT_END: commit_push -->
-
 ---
 
 ## 常见错误
-
-<!-- CONTENT_START: common_mistakes -->
 
 | 错误 | 后果 | 正确做法 |
 |---|---|---|
@@ -223,15 +200,3 @@ git push -u origin feat/plugin-host
 | 新增测试不登记 SUITES | 测试永不执行，形同没写 | 在 `verify-step0.mjs` 登记 |
 | 提交前不跑 `npm test` | 把红的分支推上去 | 必跑四条检查 |
 | 忘记覆盖 `NODE_ENV` | 装不上 devDependencies | 见 03 开发流程 |
-
-<!-- CONTENT_END: common_mistakes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 执行: git log --oneline -30（观察 commit message 风格）
-  - 执行: git branch -a（观察分支命名格式）
-  - 检查: 是否有 .github/workflows/ 与分支保护配置
-  - 检查: package.json 的 scripts 中提交前检查命令
--->

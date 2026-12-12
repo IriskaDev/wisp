@@ -1,8 +1,3 @@
-<!-- MODULE: module-analysis -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 20:02 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 模块分析
 
 > 模块文档的生成规范、现有模块清单、分析 SOP。
@@ -10,8 +5,6 @@
 ---
 
 ## 概述
-
-<!-- CONTENT_START: overview -->
 
 本仓的模块文档有两套，职责不同：
 
@@ -41,8 +34,6 @@
 
 另有 `desktop`（2396）、`provider-config`（2330）、`secrets`（1134）、`telemetry`（106）四个模块。
 
-<!-- CONTENT_END: overview -->
-
 ---
 
 ## 触发指令
@@ -59,8 +50,6 @@
 ---
 
 ## 模块分析 SOP
-
-<!-- CONTENT_START: project_structure_type -->
 
 **项目结构类型**：单包（非 monorepo）。
 
@@ -82,10 +71,6 @@ src/
 | 只提供纯函数 | 是模块，但可能不需要文档 |
 | 是另一个模块的子组件 | 不是独立模块 |
 
-<!-- CONTENT_END: project_structure_type -->
-
-<!-- CONTENT_START: doc_path_rule -->
-
 | 文档类型 | 路径 |
 |---|---|
 | 完整技术参考 | `docs/modules/<module>.md` |
@@ -102,8 +87,6 @@ docs/modules/kernel-halt.md         急停
 docs/modules/kernel-ledger.md       账本
 docs/modules/kernel-infra.md        基础设施
 ```
-
-<!-- CONTENT_END: doc_path_rule -->
 
 ---
 
@@ -167,8 +150,6 @@ tryExecute(action, claim)  不变量：最终 gate 判定与 sink.execute 之间
 
 ## 功能概述
 
-<!-- CONTENT_CONTENT_MARKER -->
-
 每个模块文档必须有独立的一句话概述。例：
 
 | 模块 | 概述 |
@@ -211,8 +192,6 @@ tryExecute(action, claim)  不变量：最终 gate 判定与 sink.execute 之间
 
 ## 相关文件
 
-<!-- CONTENT_START: related_files -->
-
 | 文件 | 作用 |
 |---|---|
 | `docs/modules/README.md` | 模块状态总表 |
@@ -220,13 +199,9 @@ tryExecute(action, claim)  不变量：最终 gate 判定与 sink.execute 之间
 | `.agent-workflow/modules/index.md` | Agent 快速索引 |
 | `docs/arch-final.md` | 架构唯一真相源（模块间的边界依据） |
 
-<!-- CONTENT_END: related_files -->
-
 ---
 
 ## 备注
-
-<!-- CONTENT_START: notes -->
 
 ### 本仓模块文档的特殊要求
 
@@ -264,16 +239,3 @@ tryExecute(action, claim)  不变量：最终 gate 判定与 sink.execute 之间
 - [ ] 确认了它的验证点覆盖
 - [ ] 更新了 `docs/modules/README.md` 的状态表
 - [ ] 更新了 `.agent-workflow/modules/index.md`
-
-<!-- CONTENT_END: notes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查目录: src/（列出所有子目录 = 候选模块）
-  - 检查目录: docs/modules/（已有文档）
-  - 检查文件: docs/modules/README.md（模块状态表）
-  - 检查文件: .agent-workflow/modules/index.md（Agent 索引）
-  - 提取: 模块清单、行数、实现状态
--->

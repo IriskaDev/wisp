@@ -1,8 +1,3 @@
-<!-- MODULE: testing-process -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-12-04 01:40 -->
-<!-- ANALYZER_VERSION: 1.1 -->
-
 # 测试流程
 
 > 测试框架、运行方式、新增测试的登记要求、证据留存。
@@ -10,8 +5,6 @@
 ---
 
 ## 测试框架
-
-<!-- CONTENT_START: framework -->
 
 **本仓不用测试框架。** 测试是纯 Node.js 脚本（`.mjs`），用 `node:assert` 做断言。
 
@@ -29,13 +22,9 @@
 - 需要把完整 stdout/stderr 原样留存为证据
 - 零依赖
 
-<!-- CONTENT_END: framework -->
-
 ---
 
 ## 运行方式
-
-<!-- CONTENT_START: how_to_run -->
 
 ### 全量测试
 
@@ -202,13 +191,9 @@ node tests/verify-step0.mjs --list             # 列出全部套件及其分层
 - 需要 Electron → `desktop` / `desktop`
 - 否则：几百毫秒内跑完的进 `fast`，会拉真实子进程 / 端口的进 `core`
 
-<!-- CONTENT_END: how_to_run -->
-
 ---
 
 ## 新增测试的登记要求
-
-<!-- CONTENT_START: register_new_test -->
 
 ### ⚠️ 这是最容易漏的一步
 
@@ -238,13 +223,9 @@ const SUITES = [
 | `S<N>` | 步骤编号 | `S0` |
 | 其他 | 按功能自拟，保持唯一 | `plugin-transport` |
 
-<!-- CONTENT_END: register_new_test -->
-
 ---
 
 ## 测试脚本写法
-
-<!-- CONTENT_START: test_script_conventions -->
 
 ### 基本骨架
 
@@ -297,13 +278,9 @@ console.log(`\n${results.length} 项通过`);
 | 急停重启 | 要真实重启 |
 | 插件进程管理 | 要真实拉起外部进程 |
 
-<!-- CONTENT_END: test_script_conventions -->
-
 ---
 
 ## 证据留存
-
-<!-- CONTENT_START: evidence -->
 
 `tests/verify-step0.mjs` 会把每次执行的结果留到磁盘：
 
@@ -321,13 +298,9 @@ verify-evidence/<时间戳>/
 - 一个用例失败不影响其他用例的记录
 - 便于事后追溯「当时到底跑没跑过」
 
-<!-- CONTENT_END: evidence -->
-
 ---
 
 ## 现有测试清单
-
-<!-- CONTENT_START: existing_tests -->
 
 本仓在 `SUITES` 登记 **82 个测试脚本**（`fast` 39 / `core` 35 / `desktop` 5 / `live` 1 / `mutation` 2），涵盖：
 
@@ -356,16 +329,3 @@ verify-evidence/<时间戳>/
 > `C52` 虽然也调 `assemblePrompt`，但 `recentTurns` 五处全是 `[]`，
 > 覆盖不到 recent 非空时的裁剪分支。教训：删测试前要确认被删的断言测的是**同一个模块**，
 > 不是「名字相近的功能」。
-
-<!-- CONTENT_END: existing_tests -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts.test / scripts.verify
-  - 检查文件: tests/verify-step0.mjs 的 SUITES 数组
-  - 检查目录: tests/（列出全部 .mjs）
-  - 检查: 是否有 jest.config / vitest.config（本仓无）
-  - 提取: 测试命令、断言库、证据输出位置
--->

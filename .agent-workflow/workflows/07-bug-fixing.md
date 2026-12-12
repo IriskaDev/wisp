@@ -1,8 +1,3 @@
-<!-- MODULE: bug-fixing -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:58 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # Bug 排查修复
 
 > 日志、调试工具、错误定位、修复 SOP。
@@ -10,8 +5,6 @@
 ---
 
 ## 概述
-
-<!-- CONTENT_START: overview -->
 
 本仓的"Bug"分两类，排查方式不同：
 
@@ -31,13 +24,9 @@
 4. 时序层面  →  加日志，看 interleaving
 ```
 
-<!-- CONTENT_END: overview -->
-
 ---
 
 ## 日志系统
-
-<!-- CONTENT_START: logging -->
 
 ### 现状
 
@@ -72,13 +61,9 @@ console.error('[DEBUG] 当前状态', JSON.stringify(state, null, 2));
 
 **临时改动不影响提交**：加 `console.error` → 复现 → 定位 → 删除 → 正式修复。
 
-<!-- CONTENT_END: logging -->
-
 ---
 
 ## 调试工具配置
-
-<!-- CONTENT_START: debug_config -->
 
 ### Node 调试器
 
@@ -117,13 +102,9 @@ electron --inspect=5858 dist/desktop/main.js
 node --inspect-brk tests/v11-halted-block.mjs
 ```
 
-<!-- CONTENT_END: debug_config -->
-
 ---
 
 ## 错误追踪平台
-
-<!-- CONTENT_START: error_tracking -->
 
 **无。** 本地进程，没有 Sentry / 类似的接入。
 
@@ -135,13 +116,9 @@ node --inspect-brk tests/v11-halted-block.mjs
 
 一期不需要错误上报——使用者就是开发者本人。
 
-<!-- CONTENT_END: error_tracking -->
-
 ---
 
 ## Bug 修复 SOP
-
-<!-- CONTENT_START: fix_workflow -->
 
 ### Step 1 · 复现
 
@@ -202,10 +179,6 @@ fix: <现象>
 影响：<是否影响其他路径>
 ```
 
-<!-- CONTENT_END: fix_workflow -->
-
-<!-- CONTENT_START: branch_for_fix -->
-
 ```bash
 git checkout main
 git pull
@@ -219,39 +192,19 @@ git checkout -b fix/<slug>
 | `fix/halt-epoch-not-bumped` | `fix/add-if-statement` |
 | `fix/memory-cross-entity-read` | `fix/change-handle` |
 
-<!-- CONTENT_END: branch_for_fix -->
-
-<!-- CONTENT_START: build_cmd_for_fix -->
-
 ```bash
 npm run build
 ```
-
-<!-- CONTENT_END: build_cmd_for_fix -->
-
-<!-- CONTENT_START: unit_test_cmd -->
 
 ```bash
 node tests/<相关的>.mjs
 ```
 
-<!-- CONTENT_END: unit_test_cmd -->
-
-<!-- CONTENT_START: full_test_cmd -->
-
 ```bash
 npm test
 ```
 
-<!-- CONTENT_END: full_test_cmd -->
-
-<!-- CONTENT_START: full_platform_build_cmd -->
-
 **不适用。** 单平台（Node + Electron），无多平台构建矩阵。
-
-<!-- CONTENT_END: full_platform_build_cmd -->
-
-<!-- CONTENT_START: git_commit_cmd -->
 
 ```bash
 git add <改动文件>
@@ -259,23 +212,15 @@ git commit -m "fix: <现象描述>"
 git push -u origin fix/<slug>
 ```
 
-<!-- CONTENT_END: git_commit_cmd -->
-
 ---
 
 ## Hotfix 流程
 
-<!-- CONTENT_START: hotfix_workflow -->
-
 **不适用。** 无发布版本，所有修复走正常流程。
-
-<!-- CONTENT_END: hotfix_workflow -->
 
 ---
 
 ## 本仓常见问题速查
-
-<!-- CONTENT_START: common_bugs -->
 
 | 现象 | 可能原因 | 先查什么 |
 |---|---|---|
@@ -287,13 +232,9 @@ git push -u origin fix/<slug>
 | 反证脚本静默通过 | CRLF 检出导致文本比对失效 | 检查行尾 |
 | 第二个实例起不来 | 锁未释放 | `<dataDir>/kernel/kernel.lock` |
 
-<!-- CONTENT_END: common_bugs -->
-
 ---
 
 ## 相关文件
-
-<!-- CONTENT_START: related_files -->
 
 | 文件 | 作用 |
 |---|---|
@@ -302,13 +243,9 @@ git push -u origin fix/<slug>
 | `tests/verify-step0.mjs` | 全量测试编排 |
 | `verify-evidence/` | 历史测试证据 |
 
-<!-- CONTENT_END: related_files -->
-
 ---
 
 ## 备注
-
-<!-- CONTENT_START: notes -->
 
 ### 最难查的三类问题
 
@@ -329,16 +266,3 @@ git push -u origin fix/<slug>
 记忆跨实体、插件角色越权。这类问题不会报错，只会表现成"莫名读到了别人的数据"。
 
 查法：搜所有读路径，确认没有绕过 owner 校验的。
-
-<!-- CONTENT_END: notes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts（build / test / typecheck）
-  - 检查文件: docs/DEVELOPMENT.md
-  - 检查: 是否有日志框架（本仓无，用 console）
-  - 检查: 是否有错误上报平台（本仓无）
-  - 提取: 调试命令、常见故障、排查顺序
--->

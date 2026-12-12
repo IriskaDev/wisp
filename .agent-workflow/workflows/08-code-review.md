@@ -1,8 +1,3 @@
-<!-- MODULE: code-review -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:10 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 代码 Review
 
 > 评审规则、评审人、自查清单。
@@ -10,8 +5,6 @@
 ---
 
 ## 本仓的评审规则
-
-<!-- CONTENT_START: review_policy -->
 
 **当前为个人开源维护模式，不强制指定 PR 评审人；待 CI 通过并完成自查后合入。**
 
@@ -37,13 +30,9 @@
 | 触发 | 提 PR 时 | 实现完成后、合入前 |
 | 目的 | 仓库权限与合入把关 | 覆盖设计、实现、隔离与可测性 |
 
-<!-- CONTENT_END: review_policy -->
-
 ---
 
 ## 自查清单
-
-<!-- CONTENT_START: self_check -->
 
 不设评审人**不等于不评审**。提交前必须自查：
 
@@ -91,13 +80,9 @@
 | 3 | 是否有注释掉的代码 |
 | 4 | 是否把临时文件带进了提交 |
 
-<!-- CONTENT_END: self_check -->
-
 ---
 
 ## 关注点清单
-
-<!-- CONTENT_START: focus_points -->
 
 本仓的特殊之处，评审（自查）时要特别注意：
 
@@ -126,13 +111,9 @@
 | 额度账本是否先落盘再发请求 | 顺序反了会被「崩溃重启」绕过 |
 | 急停状态是否先落盘 | 否则崩溃重启会恢复运行 |
 
-<!-- CONTENT_END: focus_points -->
-
 ---
 
 ## PR 描述要求
-
-<!-- CONTENT_START: mr_description -->
 
 即使是直接合入，PR 描述也要写清：
 
@@ -159,15 +140,3 @@
 ```
 
 **不要只写标题不写正文。** 合入后再回看时，正文是唯一的上下文来源。
-
-<!-- CONTENT_END: mr_description -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: AGENTS.md 的「交付约定（GitHub 工作流）」一节
-  - 检查文件: .github/CODEOWNERS（如启用）
-  - 检查文件: .github/PULL_REQUEST_TEMPLATE.md
-  - 提取: 评审规则、PR 模板、自查与 CI 门禁
--->

@@ -33,4 +33,4 @@
 3. 更新正文后同步本表与[`docs/modules/README.md`](../../docs/modules/README.md)；不在本目录另存同一业务正文。
 4. 若删除旧模块正文，保留其索引行并说明新入口/移除状态；现有路径本次均保留。
 
-写作结构见[`模块模板`](../../docs/modules/_template.md)；分析流程骨架见[`09-module-analysis.md`](../workflows/09-module-analysis.md)。本索引落地正文路径遵循当前文档整理任务的明确要求，不表示项目阶段一流程分析已完成。
+写作结构见[`模块模板`](../../docs/modules/_template.md)；分析流程骨架见[`09-module-analysis.md`](../workflows/09-module-analysis.md)。

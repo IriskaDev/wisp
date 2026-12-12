@@ -1,8 +1,3 @@
-<!-- MODULE: build-process -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 19:05 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 编译流程
 
 > 构建命令、产物路径、编译产物与资源拷贝。
@@ -10,8 +5,6 @@
 ---
 
 ## 构建命令
-
-<!-- CONTENT_START: build_commands -->
 
 | 命令 | 作用 | 产物 |
 |---|---|---|
@@ -40,13 +33,9 @@
 
 `typecheck` 用 `tsc --noEmit`，适合快速验证不产生产物。
 
-<!-- CONTENT_END: build_commands -->
-
 ---
 
 ## 产物路径
-
-<!-- CONTENT_START: artifacts -->
 
 ```
 wisp/wisp/
@@ -81,13 +70,9 @@ wisp/wisp/
 - 构建可重现，不需要版本控制产物
 - 避免多分支切换时的产物混淆
 
-<!-- CONTENT_END: artifacts -->
-
 ---
 
 ## 依赖安装
-
-<!-- CONTENT_START: dependencies_install -->
 
 ### 安装命令
 
@@ -121,13 +106,9 @@ npm ls --depth=0
 
 如果只有 `ws` 和 `@types/ws`，说明 devDependencies 被 `NODE_ENV=production` 剥掉了。
 
-<!-- CONTENT_END: dependencies_install -->
-
 ---
 
 ## 常见构建问题
-
-<!-- CONTENT_START: build_issues -->
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -138,16 +119,3 @@ npm ls --depth=0
 | 编译报 `verbatimModuleSyntax` | 仅类型的 import 没用 `import type` | 加 `import type` |
 | `dist/main.js` 不存在 | 没 build | `npm run build` |
 | 资源文件缺失 | `copy-assets.mjs` 没跑 | 用 `npm run build` 而非 `tsc` 单跑 |
-
-<!-- CONTENT_END: build_issues -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: package.json 的 scripts.build / scripts.typecheck
-  - 检查文件: tsconfig.json 的 outDir / declaration / sourceMap
-  - 检查文件: scripts/copy-assets.mjs（如有）
-  - 检查文件: .gitignore 是否含 dist/
-  - 检查文件: .npmrc（本仓无，靠命令行参数）
--->

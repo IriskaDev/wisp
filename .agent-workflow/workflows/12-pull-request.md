@@ -1,8 +1,3 @@
-<!-- MODULE: pull-request -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-12-12 17:00 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # PR 提交（GitHub Pull Request）
 
 > Pull Request 创建流程、描述模板、CI 检查与合入规则。
@@ -10,8 +5,6 @@
 ---
 
 ## 本仓的 PR 规则
-
-<!-- CONTENT_START: mr_policy -->
 
 **托管平台**：GitHub（`https://github.com/IriskaDev/wisp`），默认主干分支为 `main`，使用 `gh` CLI 操作。
 
@@ -28,13 +21,9 @@
 - 默认使用 Merge Commit（`--merge`），保留特性分支历史，便于按 commit 追溯设计与回滚：
   `Merge pull request #<num> from IriskaDev/<branch>`
 
-<!-- CONTENT_END: mr_policy -->
-
 ---
 
 ## 创建 PR 前
-
-<!-- CONTENT_START: before_mr -->
 
 ### 必跑清单
 
@@ -66,13 +55,9 @@ git rebase origin/main
 git push --force-with-lease
 ```
 
-<!-- CONTENT_END: before_mr -->
-
 ---
 
 ## PR 描述模板（与 `.github/PULL_REQUEST_TEMPLATE.md` 一致）
-
-<!-- CONTENT_START: mr_template -->
 
 ```markdown
 ## 改了什么
@@ -106,13 +91,9 @@ git push --force-with-lease
 - 相关文档：
 ```
 
-<!-- CONTENT_END: mr_template -->
-
 ---
 
 ## 创建、等待 CI 与合入
-
-<!-- CONTENT_START: create_merge -->
 
 ### 创建 PR
 
@@ -152,13 +133,9 @@ git branch -d feat/my-change
 
 **未合入不能标 DONE。**
 
-<!-- CONTENT_END: create_merge -->
-
 ---
 
 ## 常见问题
-
-<!-- CONTENT_START: common_issues -->
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -172,14 +149,3 @@ git branch -d feat/my-change
 
 1. 按 [`08-code-review.md`](08-code-review.md) 自查清单逐项核对
 2. 涉及记忆隔离、人格指纹、配额账本、急停门控等关键不变量时，在本地跑全量 `npm test` 并可借助 AI 多视角辅助复核
-
-<!-- CONTENT_END: common_issues -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则：
-  - 检查文件: AGENTS.md 的「GitHub 工作流」约定
-  - 检查文件: .github/PULL_REQUEST_TEMPLATE.md 与 .github/workflows/ci.yml
-  - 提取: PR 规则、gh CLI 命令、CI 门禁、合入方式
--->

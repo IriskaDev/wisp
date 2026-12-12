@@ -1,8 +1,3 @@
-<!-- MODULE: project-overview -->
-<!-- STATUS: DONE -->
-<!-- LAST_ANALYZED: 2026-11-24 18:55 -->
-<!-- ANALYZER_VERSION: 1.0 -->
-
 # 项目说明
 
 > 项目基本信息、技术栈、架构概览和核心依赖说明。
@@ -10,8 +5,6 @@
 ---
 
 ## 概述
-
-<!-- CONTENT_START: overview -->
 
 **项目名称**：`wisp-kernel`（wisp AI 实体陪伴运行时内核）
 
@@ -36,13 +29,9 @@
 4. 全局调度与额度账本
 5. 全局急停（持久化状态，崩溃重启后仍停）
 
-<!-- CONTENT_END: overview -->
-
 ---
 
 ## 技术栈
-
-<!-- CONTENT_START: tech_stack -->
 
 | 项 | 值 | 说明 |
 |---|---|---|
@@ -74,13 +63,9 @@
 - Record 读取必须用方括号
 - 仅类型的 import 必须用 `import type`
 
-<!-- CONTENT_END: tech_stack -->
-
 ---
 
 ## 架构概览
-
-<!-- CONTENT_START: architecture -->
 
 **架构模式**：多进程，业务集中在独立 headless 内核进程。
 
@@ -121,13 +106,9 @@ user / peer / world → EntityActor → GlobalScheduler → QuotaLedger → Gate
                                      └→ ActionArbiter → 插件（或 test sink）
 ```
 
-<!-- CONTENT_END: architecture -->
-
 ---
 
 ## 目录结构说明
-
-<!-- CONTENT_START: directory_structure -->
 
 ```
 wisp/wisp/
@@ -159,13 +140,9 @@ wisp/wisp/
 └── REQUIREMENTS.md          需求与验证目标唯一真相源
 ```
 
-<!-- CONTENT_END: directory_structure -->
-
 ---
 
 ## 核心依赖
-
-<!-- CONTENT_START: dependencies -->
 
 | 依赖名称 | 版本 | 用途 |
 |---------|------|------|
@@ -182,13 +159,9 @@ wisp/wisp/
 - 无 ORM（用内置 `node:sqlite`）
 - 无游戏库（内核不得依赖任何游戏库）
 
-<!-- CONTENT_END: dependencies -->
-
 ---
 
 ## 主要开发者
-
-<!-- CONTENT_START: main_developers -->
 
 | 姓名/工号 | 负责模块 | 说明 |
 |---------|---------|------|
@@ -196,13 +169,9 @@ wisp/wisp/
 
 > 依据：`git remote` 指向 `github.com/IriskaDev/wisp.git`，历史提交均来自该账号。
 
-<!-- CONTENT_END: main_developers -->
-
 ---
 
 ## 相关文件
-
-<!-- CONTENT_START: related_files -->
 
 | 文件 | 作用 |
 |---|---|
@@ -213,13 +182,9 @@ wisp/wisp/
 | `.agent-workflow/` | 本工作流本身 |
 | `AGENTS.md` | Agent 入口索引 |
 
-<!-- CONTENT_END: related_files -->
-
 ---
 
 ## 备注
-
-<!-- CONTENT_START: notes -->
 
 ### 已知环境陷阱
 
@@ -249,15 +214,3 @@ npm install
 `npm test` 执行 `npm run build && node tests/verify-step0.mjs`。后者按 `SUITES` 数组依次跑各测试脚本。
 
 **新增测试必须登记到 `tests/verify-step0.mjs` 的 `SUITES` 数组**，否则不会被 `npm test` 执行。
-
-<!-- CONTENT_END: notes -->
-
----
-
-<!-- DETECTION_HINTS:
-  探测规则（Agent 分析时使用）：
-  - 检查文件: README.md, REQUIREMENTS.md, package.json, tsconfig.json
-  - 检查目录: src/, tests/, docs/, scripts/
-  - 提取信息: 项目名称(name字段)、描述、版本、依赖列表、engines.node
-  - 主要开发者分析: git remote 指向 IriskaDev/wisp.git；git log 全部提交来自该账号
--->
