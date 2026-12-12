@@ -1,0 +1,22 @@
+{
+  "//": "renderer 的独立 typecheck（design.md §11.5）：DOM lib + allowJs/checkJs/noEmit，不让 UI 靠 exclude 躲检查",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": []
+  },
+  "include": ["../../src/desktop/renderer/**/*.js", "../../src/desktop/renderer/**/*.d.ts"]
+}
