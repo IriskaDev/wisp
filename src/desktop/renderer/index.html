@@ -1,0 +1,761 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+  />
+  <title>wisp · Companion Studio</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- ===================== 一体化 Studio 顶栏（36px） =====================
+       取代 Windows 原生标题栏 + 菜单栏（原 62px 双层铬框）。
+       左区：品牌 + 实时面包屑；中区：可拖拽空白；右区：内核/在玩双胶囊。
+       右侧留白是给系统原生 — □ × 的热区，绝不往里放可交互元素。 -->
+  <header class="titlebar" id="titlebar">
+    <div class="titlebar-left">
+      <span class="titlebar-brand" title="wisp · Companion Studio">W</span>
+      <span class="titlebar-title">wisp</span>
+      <span class="titlebar-sep" aria-hidden="true">/</span>
+      <span class="titlebar-crumb" id="titlebar-crumb">陪伴</span>
+    </div>
+    <div class="titlebar-drag" aria-hidden="true"></div>
+    <div class="titlebar-right">
+      <button
+        type="button"
+        class="tb-pill is-warn"
+        id="titlebar-kernel-pill"
+        title="查看运行控制台"
+      >
+        <span class="tb-dot" aria-hidden="true"></span>
+        <span id="titlebar-kernel-text">启动中</span>
+      </button>
+      <button
+        type="button"
+        class="tb-pill tb-pill-play is-hidden"
+        id="titlebar-play-pill"
+        title="查看在玩伙伴"
+      >
+        <span class="tb-dot" aria-hidden="true"></span>
+        <span id="titlebar-play-text"></span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ===================== 左侧导航轨 ===================== -->
+  <nav class="rail" id="rail" aria-label="主导航">
+    <div class="rail-nav" id="tabs">
+      <button type="button" class="tab is-active" data-tab="companions" title="陪伴">
+        <span class="tab-icon" data-icon="companions"></span>
+        <span class="tab-label">陪伴</span>
+      </button>
+      <button type="button" class="tab" data-tab="play" title="世界">
+        <span class="tab-icon" data-icon="world"></span>
+        <span class="tab-label">世界</span>
+      </button>
+      <button type="button" class="tab" data-tab="providers" title="服务商">
+        <span class="tab-icon" data-icon="providers"></span>
+        <span class="tab-label">服务商</span>
+      </button>
+      <button type="button" class="tab" data-tab="plugins" title="插件">
+        <span class="tab-icon" data-icon="plugins"></span>
+        <span class="tab-label">插件</span>
+      </button>
+      <button type="button" class="tab" data-tab="runtime" title="控制台">
+        <span class="tab-icon" data-icon="runtime"></span>
+        <span class="tab-label">控制台</span>
+      </button>
+    </div>
+    <div class="rail-foot">
+      <button type="button" class="rail-btn" id="theme-toggle" title="切换主题">
+        <span class="rail-btn-icon" id="theme-icon" data-icon="moon"></span>
+      </button>
+      <button type="button" class="rail-btn rail-btn-danger" id="quick-halt" title="急停">
+        <span class="rail-btn-icon" data-icon="warning"></span>
+      </button>
+      <span class="rail-lamp" id="lifecycle" title="内核状态">启动中</span>
+    </div>
+  </nav>
+
+  <!-- ===================== 主工作区 ===================== -->
+  <main class="stage" id="stage">
+    <!-- 全局横幅：急停 / 锁冲突 -->
+    <div class="banner-host" id="banner-host"></div>
+
+    <!-- ---------- 视图一：陪伴空间 ---------- -->
+    <section class="view is-active" id="panel-companions" data-view="companions">
+      <aside class="companions-rail">
+        <div class="rail-head">
+          <h2 class="rail-title">伙伴</h2>
+          <button type="button" class="icon-btn" id="entity-refresh" title="刷新">
+            <span data-icon="refresh"></span>
+          </button>
+        </div>
+        <div class="rail-search">
+          <span class="search-icon" data-icon="search"></span>
+          <input type="search" id="companion-filter" placeholder="搜索伙伴…" aria-label="搜索伙伴" />
+        </div>
+        <ul class="companion-list" id="entity-list"></ul>
+        <button type="button" class="btn primary block" id="entity-new">
+          <span data-icon="plus"></span> 新建伙伴
+        </button>
+        <!--
+          已归档入口：次级样式（ghost），永远排在「新建伙伴」下方。
+
+          计数徽章 `#entity-trash-count` 在归档为空时挂 `is-hidden` —— 一个
+          恒显示的 "0" 会让人以为那里总有东西，反而弱化了真正的提示作用。
+        -->
+        <button type="button" class="btn ghost block trash-entry" id="entity-trash-open">
+          <span data-icon="archive"></span>
+          <span>已归档</span>
+          <span class="trash-count is-hidden" id="entity-trash-count">0</span>
+        </button>
+        <div class="rail-message" id="entity-message" role="status"></div>
+      </aside>
+
+      <section class="chat-stage" id="chat-stage">
+        <header class="chat-head">
+          <div class="chat-peer" id="chat-peer">
+            <span class="chat-peer-name" id="chat-peer-name">未选择伙伴</span>
+            <span class="chat-peer-sub" id="chat-peer-sub"></span>
+          </div>
+          <div class="chat-head-actions">
+            <select id="chat-entity" class="visually-hidden" aria-label="选择要对话的实体"></select>
+            <button type="button" class="icon-btn" id="chat-refresh" title="刷新对话">
+              <span data-icon="refresh"></span>
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              id="inspector-toggle"
+              aria-expanded="true"
+              aria-controls="inspector"
+              aria-label="收起检视器"
+              title="收起检视器"
+            >
+              <span data-icon="chevron"></span>
+            </button>
+          </div>
+        </header>
+
+        <div class="chat-playbar is-hidden" id="chat-playbar"></div>
+
+        <div class="chat-turns" id="chat-turns" role="log" aria-live="polite"></div>
+
+        <form class="chat-compose" id="chat-form" autocomplete="off">
+          <textarea
+            id="chat-input"
+            rows="2"
+            placeholder="和伙伴说点什么…（Enter 发送，Shift+Enter 换行）"
+            maxlength="4000"
+            required
+          ></textarea>
+          <div class="compose-foot">
+            <span class="compose-count" id="chat-count">0 / 4000</span>
+            <button type="submit" class="btn primary" id="chat-send">发送</button>
+          </div>
+        </form>
+        <div class="chat-message" id="chat-message" role="status"></div>
+        <p class="hint" id="chat-hint"></p>
+      </section>
+
+      <aside class="inspector" id="inspector">
+        <div
+          class="inspector-resizer"
+          id="inspector-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整检查栏宽度"
+          title="拖动调整宽度，双击恢复默认"
+          tabindex="0"
+        ></div>
+        <div class="inspector-tabs" role="tablist">
+          <button type="button" class="insp-tab is-active" data-insp="profile" role="tab">档案</button>
+          <button type="button" class="insp-tab" data-insp="memory" role="tab">记忆</button>
+          <button type="button" class="insp-tab" data-insp="play" role="tab">游玩</button>
+        </div>
+
+        <div class="inspector-body">
+          <div class="insp-panel is-active" data-insp-panel="profile">
+            <section class="detail" id="entity-detail">
+              <h3 id="ed-title">档案</h3>
+              <dl class="kv" id="ed-kv"></dl>
+              <div id="ed-persona" class="persona-stack"></div>
+              <!-- Phase 2-A：伙伴生命周期 -->
+              <div class="lifecycle-actions" id="ed-lifecycle">
+                <button type="button" class="btn" id="ed-toggle-status">暂停伙伴</button>
+                <button type="button" class="btn" id="ed-edit">编辑档案</button>
+                <button type="button" class="btn" id="ed-delete">归档伙伴</button>
+                <p class="hint" id="ed-lifecycle-hint"></p>
+              </div>
+            </section>
+          </div>
+          <div class="insp-panel" data-insp-panel="memory">
+            <section class="insp-memory" id="insp-memory">
+              <div class="insp-play-head">
+                <h3>伙伴记得什么</h3>
+                <button type="button" class="icon-btn" id="insp-memory-refresh" title="刷新记忆">
+                  <span data-icon="refresh"></span>
+                </button>
+              </div>
+
+              <!-- 概览条 + 关键词筛选 -->
+              <div class="memory-overview" id="insp-memory-overview"></div>
+              <input
+                type="search"
+                id="insp-memory-filter"
+                class="memory-filter"
+                placeholder="按关键词筛选…"
+                aria-label="按关键词筛选记忆"
+              />
+
+              <!-- 长期画像 -->
+              <details class="memory-section" data-memory-section="profile" open>
+                <summary>长期画像 <span class="memory-count" id="insp-memory-profile-count"></span></summary>
+                <ul class="list list-compact" id="insp-memory-profile"></ul>
+              </details>
+
+              <!-- 共同经历 -->
+              <details class="memory-section" data-memory-section="episodes" open>
+                <summary>共同经历 <span class="memory-count" id="insp-memory-episodes-count"></span></summary>
+                <ul class="list list-compact" id="insp-memory-episodes"></ul>
+              </details>
+
+              <!-- 事实记录 -->
+              <details class="memory-section" data-memory-section="facts" open>
+                <summary>事实记录 <span class="memory-count" id="insp-memory-facts-count"></span></summary>
+                <ul class="list list-compact" id="insp-memory-facts"></ul>
+              </details>
+
+              <p class="hint" id="insp-memory-hint"></p>
+            </section>
+          </div>
+          <div class="insp-panel" data-insp-panel="play">
+            <section class="insp-play" id="insp-play">
+              <div class="insp-play-head">
+                <h3>游玩状态</h3>
+                <button type="button" class="icon-btn" id="insp-play-refresh" title="刷新游玩状态">
+                  <span data-icon="refresh"></span>
+                </button>
+              </div>
+              <ul class="list" id="insp-play-list"></ul>
+              <button type="button" class="btn" id="insp-play-leave" disabled>让它退出世界</button>
+
+              <!-- 实体级游玩配置：每个已接入的游玩插件一个折叠项 -->
+              <details class="memory-section insp-play-configs" id="insp-play-configs" open>
+                <summary>游玩插件配置</summary>
+                <div id="insp-play-configs-list"></div>
+                <p class="hint" id="insp-play-configs-hint"></p>
+              </details>
+
+              <!-- Phase 2-B-2：实时状态槽（只读，游戏插件上报） -->
+              <details class="memory-section" id="insp-state-section" open>
+                <summary>实时状态 <span class="memory-count" id="insp-state-count"></span></summary>
+                <p class="state-activity" id="insp-state-activity"></p>
+                <ul class="list list-compact" id="insp-state-list"></ul>
+                <details class="state-notes" id="insp-state-notes-wrap" hidden>
+                  <summary>本场工作备忘</summary>
+                  <ul class="list list-compact" id="insp-state-notes"></ul>
+                </details>
+                <p class="hint" id="insp-state-hint"></p>
+              </details>
+
+              <!-- Phase 2-B-1：世界功能笔记（只读） -->
+              <details class="memory-section" id="insp-notes-section">
+                <summary>世界功能笔记 <span class="memory-count" id="insp-notes-count"></span></summary>
+                <p class="memory-world" id="insp-notes-world"></p>
+                <ul class="list list-compact" id="insp-notes-list"></ul>
+              </details>
+              <p class="hint" id="insp-play-hint"></p>
+            </section>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- ---------- 视图二：世界与游玩 ---------- -->
+    <section class="view" id="panel-play" data-view="play">
+      <div class="view-head">
+        <h1 class="view-title">世界</h1>
+        <p class="view-sub">
+          告诉实体你在哪，然后在对话里邀请它一起玩即可 ——
+          <strong>实体游戏名默认沿用它自己的名字</strong>，无需另外配置。
+        </p>
+        <button type="button" class="btn" id="play-refresh">刷新</button>
+      </div>
+
+      <div class="play-grid">
+        <article class="card card-hero">
+          <h2 class="card-title">我当前所在的世界</h2>
+          <div class="field">
+            <label for="play-presence-plugin">游戏插件</label>
+            <select id="play-presence-plugin"></select>
+          </div>
+          <div id="play-presence-fields" class="field-row"></div>
+          <div class="card-actions">
+            <button type="button" class="btn primary" id="play-presence-report">
+              告诉实体我在这里
+            </button>
+            <button type="button" class="btn" id="play-presence-clear">清除</button>
+          </div>
+          <p class="hint" id="play-presence-hint"></p>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">在线伙伴</h2>
+          <div class="field">
+            <label for="play-entity">选择伙伴</label>
+            <select id="play-entity"></select>
+          </div>
+          <ul class="list" id="play-status"></ul>
+          <button type="button" class="btn" id="play-leave">让它退出世界</button>
+          <p class="hint" id="play-status-hint"></p>
+        </article>
+
+        <article class="card card-wide">
+          <h2 class="card-title">可加入的游戏插件</h2>
+          <ul class="list" id="play-plugins"></ul>
+        </article>
+
+        <!-- Phase 2-A：我的游戏账号 -->
+        <article class="card card-wide" id="play-profile-card">
+          <h2 class="card-title">我的游戏账号</h2>
+          <p class="hint">
+            你在某个游戏里叫什么名字。填了之后，伙伴才能区分「你在说话」和「路人在说话」。
+          </p>
+          <form class="field-row" id="play-profile-form" autocomplete="off">
+            <div class="field">
+              <label for="play-profile-plugin">游戏插件</label>
+              <select id="play-profile-plugin"></select>
+            </div>
+            <div class="field">
+              <label for="play-profile-account">我在这个游戏里叫</label>
+              <input id="play-profile-account" type="text" maxlength="128" placeholder="游戏内昵称" required />
+            </div>
+            <div class="field">
+              <label for="play-profile-note">备注（可选）</label>
+              <input id="play-profile-note" type="text" maxlength="256" placeholder="例如 主号 / 小号" />
+            </div>
+            <div class="card-actions">
+              <button type="submit" class="btn primary" id="play-profile-save">保存</button>
+            </div>
+          </form>
+          <ul class="list" id="play-profile-list"></ul>
+          <p class="hint" id="play-profile-hint"></p>
+        </article>
+      </div>
+    </section>
+
+    <!-- ---------- 视图三：模型服务商 ---------- -->
+    <section class="view" id="panel-providers" data-view="providers">
+      <div class="view-head">
+        <h1 class="view-title">模型服务商</h1>
+        <p class="view-sub">接入模型服务，伙伴的大脑来自这里。</p>
+        <div class="head-actions">
+          <input type="search" id="provider-search" placeholder="搜索服务商…" aria-label="搜索服务商" />
+          <button type="button" id="provider-refresh" class="btn">刷新</button>
+          <button type="button" id="provider-new" class="btn primary">新增</button>
+        </div>
+      </div>
+
+      <div id="provider-message" class="message" role="status"></div>
+      <ul id="provider-list" class="provider-grid"></ul>
+    </section>
+
+    <!-- ---------- 视图四：插件管理 ---------- -->
+    <section class="view" id="panel-plugins" data-view="plugins">
+      <div class="view-head">
+        <h1 class="view-title">插件</h1>
+        <p class="view-sub">管理已安装的外部插件，控制启停并按声明 Schema 配置参数。</p>
+        <div class="head-actions">
+          <button type="button" id="plugins-refresh" class="btn">刷新</button>
+        </div>
+      </div>
+
+      <div id="plugins-message" class="message" role="status"></div>
+      <ul id="plugins-list" class="plugin-grid"></ul>
+    </section>
+
+    <!-- ---------- 视图五：运行控制台 ---------- -->
+    <section class="view" id="panel-runtime" data-view="runtime">
+      <div class="view-head">
+        <h1 class="view-title">控制台</h1>
+        <p class="view-sub">内核进程、安全闸门与伙伴运行概览。</p>
+        <button type="button" id="status-refresh" class="btn">刷新</button>
+      </div>
+
+      <div id="status-message" class="message" role="status"></div>
+      <div id="status-groups"></div>
+
+      <article class="card card-hero">
+        <h2 class="card-title">安全闸门</h2>
+        <p class="hint">急停会立即停止一切模型调用与身体动作，重启内核后仍保持。</p>
+        <div class="card-actions">
+          <button type="button" id="status-halt" class="btn danger">急停</button>
+          <button type="button" id="status-resume" class="btn">恢复</button>
+          <button type="button" id="status-restart" class="btn">重启内核</button>
+        </div>
+        <dl class="kv is-hidden" id="status-kv"></dl>
+        <div class="hint" id="status-halt-hint"></div>
+      </article>
+
+      <article class="card">
+        <h2 class="card-title">伙伴运行总览</h2>
+        <ul id="status-entities" class="list list-compact"></ul>
+      </article>
+
+      <!-- Phase 2-A：运行监控（配额窗口 + 调用与延迟指标） -->
+      <article class="card card-wide" id="monitor-quota-card">
+        <h2 class="card-title">配额与并发窗口</h2>
+        <div class="monitor-grid" id="monitor-quota"></div>
+        <p class="hint" id="monitor-quota-hint"></p>
+      </article>
+
+      <article class="card card-wide" id="monitor-metrics-card">
+        <h2 class="card-title">调用与延迟指标</h2>
+        <div class="monitor-grid" id="monitor-metrics"></div>
+        <p class="hint" id="monitor-metrics-hint"></p>
+      </article>
+
+      <!-- 诊断开关：模型思考过程采集 -->
+      <article class="card card-wide" id="diag-reasoning-card">
+        <h2 class="card-title">思考过程采集</h2>
+        <label class="check">
+          <input type="checkbox" id="diag-capture-reasoning" />
+          <span>记录每步原生思考过程与工具调用</span>
+        </label>
+        <p class="hint" id="diag-reasoning-hint"></p>
+      </article>
+    </section>
+  </main>
+
+  <!-- ===================== 覆盖层 ===================== -->
+
+  <!-- 服务商配置抽屉 -->
+  <div class="drawer-mask" id="provider-drawer-mask"></div>
+  <aside class="drawer" id="provider-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h2 id="provider-form-title">新增服务商</h2>
+      <button type="button" class="icon-btn" id="pf-cancel" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
+    <form id="provider-form" class="drawer-body" autocomplete="off">
+      <div class="chip-wall" id="pf-preset-chips"></div>
+
+      <div class="field">
+        <label for="pf-preset">协议预设</label>
+        <select id="pf-preset"></select>
+      </div>
+      <div class="field">
+        <label for="pf-name">名称</label>
+        <input id="pf-name" type="text" maxlength="80" required placeholder="例如 DeepSeek 主力" />
+      </div>
+      <div class="field">
+        <label for="pf-protocol">协议</label>
+        <select id="pf-protocol">
+          <option value="openai-compatible">openai-compatible</option>
+          <option value="anthropic-messages">anthropic-messages</option>
+        </select>
+        <p class="hint" id="pf-protocol-hint"></p>
+      </div>
+      <div class="field">
+        <label for="pf-base-url">基址</label>
+        <input id="pf-base-url" type="url" placeholder="https://api.example.com/v1" required />
+      </div>
+      <div class="field">
+        <label for="pf-models-path">模型列表路径</label>
+        <input id="pf-models-path" type="text" placeholder="留空则用 基址/models" />
+      </div>
+      <div class="field">
+        <label for="pf-secret">密钥</label>
+        <input id="pf-secret" type="password" autocomplete="off" placeholder="粘贴后仅单向写入内核" />
+      </div>
+      <label class="check">
+        <input id="pf-ack" type="checkbox" />
+        <span>我确认密钥会以未加密形式落到本机数据目录</span>
+      </label>
+      <div class="drawer-actions">
+        <button type="submit" class="btn primary" id="pf-submit">保存</button>
+        <button type="button" class="btn" id="pf-fetch-models">拉取模型</button>
+        <button type="button" class="btn" id="pf-test">测试连通</button>
+      </div>
+      <div class="hint" id="pf-status"></div>
+      <fieldset id="pf-models-wrap" class="is-hidden">
+        <legend>已拉取模型</legend>
+        <ul id="pf-models" class="tag-wall"></ul>
+        <p class="hint" id="pf-models-hint"></p>
+      </fieldset>
+    </form>
+  </aside>
+
+  <!-- 插件配置抽屉 -->
+  <div class="drawer-mask" id="plugin-drawer-mask"></div>
+  <aside class="drawer" id="plugin-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h2 id="plugin-form-title">配置插件</h2>
+      <button type="button" class="icon-btn" id="plg-cancel" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
+    <form id="plugin-config-form" class="drawer-body" autocomplete="off">
+      <p class="hint" id="plugin-form-meta"></p>
+      <div id="plugin-form-fields"></div>
+      <div class="drawer-actions">
+        <button type="submit" class="btn primary" id="plg-submit">保存配置</button>
+        <button type="button" class="btn" id="plg-close">取消</button>
+      </div>
+      <div class="hint" id="plugin-form-status" role="status"></div>
+    </form>
+  </aside>
+
+  <!-- 新建伙伴向导 -->
+  <!--
+    弹窗主体必须是遮罩的**内部子节点**，不能是兄弟。
+
+    `.modal` 自身没有 position / z-index（只有 `.modal-mask` 有
+    `position: fixed; z-index: 40`），打开时的 `modal-pop` 动画会让
+    `transform` 非 none、临时生成一个层叠上下文，于是弹窗在 0.18s 内
+    看起来浮在上面；动画一结束（`animation-fill-mode: none`）`transform`
+    退回 none、临时层叠上下文销毁，`position: static` 的弹窗立即被
+    `.stage` / `.rail` / `.modal-mask` 压到最底层 —— 表现为「闪一下就消失」。
+    嵌进遮罩内才能继承遮罩的定位与层级。
+  -->
+  <div class="modal-mask" id="wizard-mask">
+  <div class="modal modal-wizard" id="wizard" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="modal-head">
+      <h3 class="modal-title" id="wizard-title">新建伙伴 · 第 1 步 / 共 2 步</h3>
+      <button type="button" class="icon-btn" id="ef-cancel" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
+    <form id="entity-form" class="modal-body" autocomplete="off">
+      <!-- Step 1 -->
+      <div class="wizard-step is-active" data-step="1">
+        <div class="field">
+          <label for="ef-name">名字</label>
+          <input id="ef-name" type="text" maxlength="80" required placeholder="例如 阿罗娜" />
+        </div>
+        <div class="field">
+          <label>头像色</label>
+          <div class="avatar-picker" id="ef-avatar-picker"></div>
+        </div>
+        <div class="field">
+          <label for="ef-provider">服务商</label>
+          <select id="ef-provider" required></select>
+        </div>
+        <div class="field">
+          <label for="ef-model">模型</label>
+          <input id="ef-model" type="text" maxlength="128" placeholder="例如 deepseek-chat" required />
+        </div>
+        <div class="field">
+          <button type="button" class="btn" id="ef-fetch-models">拉取该服务商的模型</button>
+          <div class="hint" id="ef-models-status"></div>
+          <div class="row is-hidden" id="ef-models-wrap">
+            <select id="ef-model-pick" aria-label="选择已拉取到的模型"></select>
+          </div>
+          <p class="hint" id="ef-models-hint"></p>
+        </div>
+        <details class="advanced">
+          <summary>高级模型参数</summary>
+          <div class="field">
+            <label for="ef-ctx">上下文窗口</label>
+            <div class="seg" id="ef-ctx-seg">
+              <button type="button" class="is-active" data-ctx="">自动</button>
+              <button type="button" data-ctx="65536">64K</button>
+              <button type="button" data-ctx="131072">128K</button>
+              <button type="button" data-ctx="262144">256K</button>
+              <button type="button" data-ctx="1048576">1M</button>
+            </div>
+            <input id="ef-ctx" type="number" min="1" max="2097152" step="1024" placeholder="留空表示自动跟随模型" />
+            <p class="hint" id="ef-ctx-hint">自动：按当前模型能力解析（未选模型时不显示）</p>
+          </div>
+          <div class="field">
+            <label for="ef-temp">温度</label>
+            <input id="ef-temp" type="number" min="0" max="2" step="0.1" placeholder="1" />
+          </div>
+          <div class="field">
+            <label for="ef-timeout">超时（毫秒）</label>
+            <input id="ef-timeout" type="number" min="1000" step="1000" placeholder="120000" />
+          </div>
+        </details>
+      </div>
+
+      <!-- Step 2 -->
+      <div class="wizard-step" data-step="2">
+        <div class="wizard-tabs" role="tablist">
+          <button type="button" class="wiz-tab is-active" data-persona="identity">身份</button>
+          <button type="button" class="wiz-tab" data-persona="conduct">行为准则</button>
+          <button type="button" class="wiz-tab" data-persona="speech">说话风格</button>
+          <button type="button" class="wiz-tab" data-persona="relationships">关系</button>
+        </div>
+        <div class="persona-templates">
+          <span class="hint">模板：</span>
+          <button type="button" class="chip" data-template="assistant">助理型</button>
+          <button type="button" class="chip" data-template="companion">陪伴型</button>
+        </div>
+        <div class="persona-pane is-active" data-persona-pane="identity">
+          <textarea id="ef-identity" rows="6" required></textarea>
+        </div>
+        <div class="persona-pane" data-persona-pane="conduct">
+          <textarea id="ef-conduct" rows="6" required></textarea>
+        </div>
+        <div class="persona-pane" data-persona-pane="speech">
+          <textarea id="ef-speech" rows="6" required></textarea>
+          <p class="hint" id="ef-speech-hint"></p>
+        </div>
+        <div class="persona-pane" data-persona-pane="relationships">
+          <textarea id="ef-relationships" rows="6"></textarea>
+        </div>
+        <p class="hint" id="ef-bytes">合计 0 字节</p>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn" id="ef-prev">上一步</button>
+        <button type="button" class="btn primary" id="ef-next">下一步</button>
+        <button type="submit" class="btn primary is-hidden" id="ef-submit">创建伙伴</button>
+        <div class="hint" id="ef-status"></div>
+      </div>
+    </form>
+  </div>
+  </div>
+
+  <!-- 编辑档案弹窗（主体同样必须是遮罩的子节点，理由见上方向导注释） -->
+  <div class="modal-mask" id="entity-edit-mask">
+  <div class="modal modal-edit-entity" id="entity-edit-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="modal-head">
+      <h3 class="modal-title" id="ee-title">编辑档案</h3>
+      <button type="button" class="icon-btn" id="ee-close" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <div class="edit-tabs" role="tablist">
+        <button type="button" class="edit-tab is-active" id="ee-tab-basic" data-edit-tab="basic">基础与模型</button>
+        <button type="button" class="edit-tab" id="ee-tab-persona" data-edit-tab="persona">人格文档</button>
+      </div>
+
+      <div class="edit-pane is-active" data-edit-pane="basic">
+        <div class="field">
+          <label for="ee-name">名称</label>
+          <input id="ee-name" type="text" maxlength="80" placeholder="例如 阿罗娜" />
+        </div>
+        <div class="field">
+          <label for="ee-provider">服务商</label>
+          <select id="ee-provider"></select>
+        </div>
+        <div class="field">
+          <label for="ee-model">模型</label>
+          <input id="ee-model" type="text" maxlength="128" placeholder="例如 deepseek-chat" />
+        </div>
+        <div class="field">
+          <button type="button" class="btn" id="ee-fetch-models">拉取该服务商的模型</button>
+          <div class="hint" id="ee-models-status"></div>
+          <div class="row is-hidden" id="ee-models-wrap">
+            <select id="ee-model-pick" aria-label="选择已拉取到的模型"></select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="ee-ctx">上下文窗口</label>
+          <div class="seg" id="ee-ctx-seg">
+            <button type="button" data-ee-ctx="">自动</button>
+            <button type="button" data-ee-ctx="65536">64K</button>
+            <button type="button" data-ee-ctx="131072">128K</button>
+            <button type="button" data-ee-ctx="262144">256K</button>
+            <button type="button" data-ee-ctx="1048576">1M</button>
+          </div>
+          <input id="ee-ctx" type="number" min="1" max="2097152" step="1024" placeholder="留空表示自动跟随模型" />
+          <p class="hint" id="ee-ctx-hint">自动：按当前模型能力解析（未选模型时不显示）</p>
+        </div>
+        <div class="field">
+          <label for="ee-temp">温度</label>
+          <input id="ee-temp" type="number" min="0" max="2" step="0.1" placeholder="1" />
+        </div>
+        <div class="field">
+          <label for="ee-top-p">Top P</label>
+          <input id="ee-top-p" type="number" min="0" max="1" step="0.05" placeholder="1" />
+        </div>
+        <div class="field">
+          <label for="ee-max-out">最大输出 token</label>
+          <input id="ee-max-out" type="number" min="1" max="262144" step="256" placeholder="留空表示不指定" />
+          <p class="hint">留空表示不限制，由服务商决定上限。</p>
+        </div>
+        <div class="field">
+          <label for="ee-timeout">超时（毫秒）</label>
+          <input id="ee-timeout" type="number" min="1" max="120000" step="1000" placeholder="30000" />
+        </div>
+      </div>
+
+      <div class="edit-pane" data-edit-pane="persona">
+        <div class="edit-tabs" role="tablist">
+          <button type="button" class="edit-tab is-active" data-ee-persona="identity">身份</button>
+          <button type="button" class="edit-tab" data-ee-persona="conduct">行为准则</button>
+          <button type="button" class="edit-tab" data-ee-persona="speechStyle">说话风格</button>
+          <button type="button" class="edit-tab" data-ee-persona="relationships">关系</button>
+        </div>
+        <div class="edit-persona-pane is-active" data-ee-pane="identity">
+          <textarea id="ee-identity" rows="10"></textarea>
+        </div>
+        <div class="edit-persona-pane" data-ee-pane="conduct">
+          <textarea id="ee-conduct" rows="10"></textarea>
+        </div>
+        <div class="edit-persona-pane" data-ee-pane="speechStyle">
+          <textarea id="ee-speech-style" rows="10"></textarea>
+          <p class="hint" id="ee-speech-hint"></p>
+        </div>
+        <div class="edit-persona-pane" data-ee-pane="relationships">
+          <textarea id="ee-relationships" rows="10"></textarea>
+        </div>
+        <p class="hint" id="ee-bytes">合计 0 字节</p>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <button type="button" class="btn" id="ee-cancel">取消</button>
+      <button type="button" class="btn primary" id="ee-save">保存更改</button>
+      <div class="hint" id="ee-status"></div>
+    </div>
+  </div>
+  </div>
+
+  <!--
+    已归档弹窗。主体同样是遮罩的**内部子节点**（理由见上方向导注释）。
+
+    这里刻意**不**放对话入口、游玩按钮或档案编辑：已归档的伙伴没有可用的
+    记忆句柄（内核已关库），要查看或继续使用必须先「恢复」。
+  -->
+  <div class="modal-mask" id="entity-trash-mask">
+  <div class="modal modal-trash" id="entity-trash-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="modal-head">
+      <h3 class="modal-title">已归档</h3>
+      <button type="button" class="icon-btn" id="entity-trash-close" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="hint trash-hint">
+        已归档的伙伴不会出现在伙伴列表中，也无法对话或加入世界，但记忆与资料将完整保留。你可以在此恢复伙伴，或彻底清除其全部本地数据。
+      </p>
+      <div class="hint trash-status" id="entity-trash-status" role="status"></div>
+      <ul class="trash-list" id="entity-trash-list"></ul>
+    </div>
+  </div>
+  </div>
+
+  <!-- ===================== 脚本（经典 defer，按序加载） ===================== -->
+  <script defer src="ui-core.js"></script>
+  <script defer src="view-companions.js"></script>
+  <script defer src="view-play.js"></script>
+  <script defer src="view-providers.js"></script>
+  <script defer src="view-plugins.js"></script>
+  <script defer src="view-runtime.js"></script>
+  <script defer src="app.js"></script>
+</body>
+</html>
