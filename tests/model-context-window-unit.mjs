@@ -669,7 +669,7 @@ console.log('\n=== 6b3 单次请求超过 131072 单位 ===');
   // 用真实例子人格（比测试内联人格大，受保护段更接近生产）
   const personaFiles = {
     'IDENTITY.md': await readFile(join(personaDir, 'IDENTITY.md'), 'utf8'),
-    'CONDUCT.md': await readFile(join(personaDir, 'CONDUCT.md'), 'utf8'),
+    'SAFETY.md': await readFile(join(personaDir, 'SAFETY.md'), 'utf8'),
     'SPEECH_STYLE.md': await readFile(join(personaDir, 'SPEECH_STYLE.md'), 'utf8'),
     'RELATIONSHIPS.md': await readFile(join(personaDir, 'RELATIONSHIPS.md'), 'utf8'),
   };

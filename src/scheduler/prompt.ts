@@ -215,7 +215,7 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
         ].join('\n');
   const identityText = input.persona.files['IDENTITY.md'];
   const speechText = input.persona.files['SPEECH_STYLE.md'];
-  const conductText = input.persona.files['CONDUCT.md'];
+  const conductText = input.persona.files['SAFETY.md'];
   const relationshipsText = input.persona.files['RELATIONSHIPS.md'];
   const triggerText = renderTrigger(input.trigger);
   const environmentText = normalizePersonaText(input.environment ?? '');
@@ -402,7 +402,7 @@ export function assemblePrompt(input: AssembleInput): PromptAssembly {
         messages.push({ role: 'system', content: `## SPEECH_STYLE.md\n${speechText}` });
         break;
       case 'conduct':
-        messages.push({ role: 'system', content: `## CONDUCT.md\n${conductText}` });
+        messages.push({ role: 'system', content: `## SAFETY.md\n${conductText}` });
         break;
       case 'relationships':
         messages.push({ role: 'system', content: `## RELATIONSHIPS.md\n${relationshipsText}` });

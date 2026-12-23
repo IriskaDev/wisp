@@ -593,7 +593,7 @@ await check('profile_kv 真的进了 memory_fts（否则画像分区在 FTS 下�
     handle1 = await provisioner1.openHandle(ownerId);
 
     const insp1 = await handle1.inspect();
-    assert.strictEqual(insp1.userVersion, 4, 'v2 存量库应迁移至 v4');
+    assert.strictEqual(insp1.userVersion, 5, 'v2 存量库应迁移至 v5');
     assert.strictEqual(insp1.counts.profile_kv, 2, 'inspect.counts.profile_kv 统计总行数（含 valid 与 retracted）');
 
     const fts5Enabled = insp1.fts5Enabled;

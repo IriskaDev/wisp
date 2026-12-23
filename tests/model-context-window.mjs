@@ -73,7 +73,7 @@ async function buildHugePromptFixture() {
   const personaDir = join(import.meta.dirname, '..', 'examples', 'personas', 'arona');
   const personaFiles = {
     'IDENTITY.md': await readFile(join(personaDir, 'IDENTITY.md'), 'utf8'),
-    'CONDUCT.md': await readFile(join(personaDir, 'CONDUCT.md'), 'utf8'),
+    'SAFETY.md': await readFile(join(personaDir, 'SAFETY.md'), 'utf8'),
     'SPEECH_STYLE.md': await readFile(join(personaDir, 'SPEECH_STYLE.md'), 'utf8'),
     'RELATIONSHIPS.md': await readFile(join(personaDir, 'RELATIONSHIPS.md'), 'utf8'),
   };

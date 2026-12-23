@@ -356,6 +356,157 @@ try {
     antPriorToolUse.thinking === undefined,
     JSON.stringify(antPriorToolUse),
   );
+
+  // 8 · Anthropic cache_control 断点、signed thinking 回放、cache usage 解析与 DeepSeek Anthropic 映射
+  const bigSystem = '规则文本 '.repeat(1200);
+  const antCachedBody = JSON.parse(
+    buildAnthropicBody({
+      modelId: 'claude-sonnet-4-5',
+      messages: [
+        { role: 'system', content: bigSystem },
+        { role: 'user', content: '先看周边' },
+        {
+          role: 'assistant',
+          content: '',
+          reasoning: '准备观察地形',
+          reasoningSignature: 'sig-abc-123',
+          toolCalls: [{ callId: 'tc_sig', name: 'mc_observe', arguments: {} }],
+        },
+        { role: 'tool', toolCallId: 'tc_sig', name: 'mc_observe', content: '{"ok":true}' },
+        { role: 'assistant', content: '已检查完毕。' },
+        { role: 'user', content: '继续下一步' },
+      ],
+      maxOutputTokens: null,
+      reasoningEffort: 'high',
+      tools: [
+        {
+          name: 'mc_observe',
+          description: 'observe',
+          parameters: { type: 'object', properties: {} },
+        },
+      ],
+    }),
+  );
+  check(
+    '非 DeepSeek 且前缀 >= 1024 tokens 时 system 转为带 ephemeral cache_control 的块',
+    Array.isArray(antCachedBody.system) && antCachedBody.system[0]?.cache_control?.type === 'ephemeral',
+    JSON.stringify(antCachedBody.system),
+  );
+  check(
+    'tools 末项带 ephemeral cache_control',
+    antCachedBody.tools?.[0]?.cache_control?.type === 'ephemeral',
+    JSON.stringify(antCachedBody.tools),
+  );
+  check(
+    '历史倒数第二条 user 消息末块带 ephemeral cache_control',
+    antCachedBody.messages?.[2]?.content?.[0]?.cache_control?.type === 'ephemeral',
+    JSON.stringify(antCachedBody.messages?.[2]),
+  );
+  check(
+    '带 signature 的历史 tool_use 保留 thinking 启用并原样回放 thinking+signature 块',
+    antCachedBody.thinking?.type === 'enabled' &&
+      antCachedBody.messages?.[1]?.content?.[0]?.type === 'thinking' &&
+      antCachedBody.messages?.[1]?.content?.[0]?.signature === 'sig-abc-123',
+    JSON.stringify(antCachedBody.messages?.[1]),
+  );
+
+  // DeepSeek Anthropic 端不加 cache_control，且通过 output_config.effort 传参
+  const dsAntBody = JSON.parse(
+    buildAnthropicBody({
+      modelId: 'deepseek-flash',
+      baseUrl: 'https://api.deepseek.com/anthropic',
+      messages: [
+        { role: 'system', content: bigSystem },
+        { role: 'user', content: '查一下周围' },
+        {
+          role: 'assistant',
+          content: '',
+          reasoning: '准备思考',
+          toolCalls: [{ callId: 'tc_ds', name: 'mc_observe', arguments: {} }],
+        },
+        { role: 'tool', toolCallId: 'tc_ds', name: 'mc_observe', content: '{"ok":true}' },
+      ],
+      maxOutputTokens: null,
+      reasoningEffort: 'low',
+      tools: [{ name: 'mc_observe', description: 'obs', parameters: { type: 'object', properties: {} } }],
+    }),
+  );
+  check(
+    'DeepSeek Anthropic 端不注入 Anthropic 专有 cache_control 并透传 output_config.effort=low',
+    typeof dsAntBody.system === 'string' &&
+      dsAntBody.tools?.[0]?.cache_control === undefined &&
+      dsAntBody.output_config?.effort === 'low' &&
+      dsAntBody.messages?.[1]?.content?.[0]?.type === 'thinking',
+    JSON.stringify(dsAntBody),
+  );
+
+  // Anthropic SSE 解析 signature_delta + cache_read/cache_creation_input_tokens
+  const antCacheStream = [
+    'data: {"type":"message_start","message":{"usage":{"input_tokens":500,"output_tokens":1,"cache_read_input_tokens":18000,"cache_creation_input_tokens":1200}}}',
+    'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"先想想"}}',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part_1"}}',
+    'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"_part_2"}}',
+    'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"好的"}}',
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":35}}',
+  ].join('\n');
+  const antParsed = parseAnthropicStream(antCacheStream);
+  eq('Anthropic inputTokens 含未命中+命中+写入总和', antParsed.usage?.inputTokens, 19700);
+  eq('Anthropic cacheReadTokens 正确解析', antParsed.usage?.cacheReadTokens, 18000);
+  eq('Anthropic cacheWriteTokens 正确解析', antParsed.usage?.cacheWriteTokens, 1200);
+  eq('Anthropic reasoningSignature 拼接正确', antParsed.reasoningSignature, 'sig_part_1_part_2');
+  eq('signature_delta 不污染正文', antParsed.text, '好的');
+  eq('signature_delta 不污染推理文本', antParsed.reasoning, '先想想');
+
+  // DeepSeek defer_loading + 多轮 Append-Only cache_control 断点放置
+  const dsDeferBody = JSON.parse(
+    buildAnthropicBody({
+      modelId: 'deepseek-flash',
+      baseUrl: 'https://api.deepseek.com/anthropic',
+      messages: [
+        { role: 'system', content: bigSystem },
+        { role: 'user', content: 'check' },
+      ],
+      maxOutputTokens: null,
+      tools: [
+        { name: 'mc_observe', description: 'obs', parameters: { type: 'object', properties: {} }, deferLoading: true },
+        { name: 'mc_say', description: 'say', parameters: { type: 'object', properties: {} } },
+      ],
+    }),
+  );
+  check(
+    'DeepSeek Anthropic 端按 tool.deferLoading 序列化 defer_loading: true',
+    dsDeferBody.tools?.[0]?.defer_loading === true &&
+      dsDeferBody.tools?.[1]?.defer_loading === undefined,
+    JSON.stringify(dsDeferBody.tools),
+  );
+
+  const claudeAppendBody = JSON.parse(
+    buildAnthropicBody({
+      modelId: 'claude-sonnet-4-20250514',
+      baseUrl: 'https://api.anthropic.com',
+      messages: [
+        { role: 'system', content: bigSystem },
+        { role: 'user', content: 'turn0 trigger' },
+        { role: 'assistant', content: 'turn0 reply' },
+        { role: 'user', content: 'turn1 delta' },
+        { role: 'assistant', content: 'turn1 reply' },
+        { role: 'user', content: 'turn2 delta' },
+      ],
+      maxOutputTokens: null,
+      tools: [
+        { name: 'mc_observe', description: 'obs', parameters: { type: 'object', properties: {} }, deferLoading: true },
+      ],
+    }),
+  );
+  check(
+    '非 DeepSeek Claude 不传 defer_loading 且在倒数第二条 user 消息打上 ephemeral 断点',
+    claudeAppendBody.tools?.[0]?.defer_loading === undefined &&
+      claudeAppendBody.tools?.[0]?.cache_control?.type === 'ephemeral' &&
+      Array.isArray(claudeAppendBody.messages?.[2]?.content) &&
+      claudeAppendBody.messages[2].content.at(-1)?.cache_control?.type === 'ephemeral' &&
+      typeof claudeAppendBody.messages?.[4]?.content === 'string',
+    JSON.stringify({ tools: claudeAppendBody.tools, msgs: claudeAppendBody.messages }),
+  );
 } finally {
   await new Promise((resolve) => {
     server.close(resolve);

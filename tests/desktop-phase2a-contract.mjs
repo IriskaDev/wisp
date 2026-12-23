@@ -2256,90 +2256,62 @@ await check('渲染层：编辑弹窗回填服务商时把最新列表同步进 
   );
 });
 
-await check('渲染层：无样本延迟显示 —，有样本时显示真实数值（正反对照）', async () => {
-  // 正反对照才有效：只断言「出现 —」的话，任何一个无关格子、
-  // 或仅一个分位出现 — 就能让断言恒真。
-  const { byId, sandbox } = await bootRenderer();
-  await until(booted(byId), 40); // 原 flush：等条件成立
-
-  // 反面：无样本
-  sandbox.__wisp.showView('runtime');
-  await flush(150); // 观察窗口（负向：无样本时不得出现任何 ms 数值）
-  const emptyText = byId.get('monitor-metrics').textContent;
-  assert.ok(!/\d+ms/.test(emptyText), `无样本时不得出现任何 ms 数值，实际 ${JSON.stringify(emptyText)}`);
-
-  // 正面：有样本。重新拉一次，让 metrics 返回真实分位
-  sandbox.wisp.kernel.metrics = async () =>
-    ok({
-      bootId: 'b1',
-      inFlight: 2,
-      gatewayDispatched: 10,
-      schedulerSlots: { global: 1, waitingUser: 0, latestExternal: 0 },
-      rejections: {},
-      cancelCount: 0,
-      globalCallCount: 10,
-      resultCodeCounts: {},
-      latency: { p50: 120, p95: null, p99: 2500, count: null },
-      memoryWorker: { started: true, nodeVersion: 'v24', sqliteVersion: '3.45', fts5Available: true, probeRows: 1 },
-    });
-  await sandbox.__wisp.views.runtime.loadMonitor();
-  await until(() => String(byId.get('monitor-metrics').textContent || '').includes('120ms'), 150); // 原 flush：等条件成立
-
-  const sampleText = byId.get('monitor-metrics').textContent;
-  assert.ok(sampleText.includes('120ms'), `有样本时应显示 p50 实际值，实际 ${JSON.stringify(sampleText)}`);
-  assert.ok(sampleText.includes('2.50s'), `p99 2500ms 应格式化为 2.50s，实际 ${JSON.stringify(sampleText)}`);
-  assert.ok(sampleText.includes('已启动'), `Worker 启动时应显示「已启动」，实际 ${JSON.stringify(sampleText)}`);
-});
-
-await check('渲染层：控制台进入即拉 quota 与 metrics', async () => {
-  // 只验「进入视图真的拉了两块数据」。
-  // 「无样本显示什么」由上面那条正反对照用例覆盖 ——
-  // 早先在这里断言「整个容器包含任意一个 —」是无效的：
-  // 任何一个无关格子出现 — 就能让断言恒真，永久显示 — 也能通过。
+await check('渲染层：控制台移除无用监控卡片，进入时不拉 quota 与 metrics', async () => {
   const { byId, calls, sandbox } = await bootRenderer();
-  await until(booted(byId), 40); // 原 flush：等条件成立
+  await until(booted(byId), 40);
+
+  assert.strictEqual(byId.get('monitor-quota-card'), undefined, '控制台不应再渲染配额监控卡片');
+  assert.strictEqual(byId.get('monitor-quota'), undefined, '控制台不应再渲染配额格子容器');
+  assert.strictEqual(byId.get('monitor-metrics-card'), undefined, '控制台不应再渲染调用与延迟监控卡片');
+  assert.strictEqual(byId.get('monitor-metrics'), undefined, '控制台不应再渲染调用与延迟格子容器');
 
   sandbox.__wisp.showView('runtime');
-  await until(() => calls.quota > 0 && calls.metrics > 0, 120); // 原 flush：等条件成立
+  await flush(80);
 
-  assert.ok(calls.quota > 0, '进入控制台应拉一次配额');
-  assert.ok(calls.metrics > 0, '进入控制台应拉一次指标');
+  assert.strictEqual(calls.quota, 0, `进入精简后的控制台不应触发无用 quota 拉取，实际 ${calls.quota}`);
+  assert.strictEqual(calls.metrics, 0, `进入精简后的控制台不应触发无用 metrics 拉取，实际 ${calls.metrics}`);
 });
 
-await check('渲染层：配额卡片显示用量与上限，不限额显示「不限额」', async () => {
+await check('渲染层：控制台仅展示精简状态（状态 / PID / 数据目录），不重复渲染内核调试字段', async () => {
   const { byId, sandbox } = await bootRenderer();
-  await until(booted(byId), 40); // 原 flush：等条件成立
-  sandbox.__wisp.showView('runtime');
-  await until(
-    () => {
-      const quotaText = String(byId.get('monitor-quota').textContent || '');
-      return quotaText.includes('12') && quotaText.includes('不限额');
-    },
-    120,
-  ); // 原 flush：等条件成立
+  await until(booted(byId), 40);
 
-  const quotaText = byId.get('monitor-quota').textContent;
-  assert.ok(quotaText.includes('12'), `应显示已用量 12，实际 ${JSON.stringify(quotaText)}`);
-  assert.ok(quotaText.includes('60'), `应显示上限 60，实际 ${JSON.stringify(quotaText)}`);
-  assert.ok(quotaText.includes('不限额'), `token 维度 limit 为 null 时应写「不限额」，实际 ${JSON.stringify(quotaText)}`);
+  sandbox.__wisp.showView('runtime');
+  await until(() => String(byId.get('status-kv').textContent || '').includes('运行中'), 120);
+
+  const kvText = String(byId.get('status-kv').textContent || '');
+  assert.ok(kvText.includes('运行中'), `应显示运行中，实际 ${JSON.stringify(kvText)}`);
+  assert.ok(kvText.includes('进程 PID') && kvText.includes('1'), `应显示进程 PID，实际 ${JSON.stringify(kvText)}`);
+  assert.ok(kvText.includes('数据目录') && kvText.includes('D:/tmp'), `应显示数据目录，实际 ${JSON.stringify(kvText)}`);
+  assert.ok(!kvText.includes('bootId') && !kvText.includes('revision') && !kvText.includes('haltGeneration'),
+    `不应再展示内部调试字段，实际 ${JSON.stringify(kvText)}`);
+  assert.strictEqual(
+    String(byId.get('status-groups').textContent || '').trim(),
+    '',
+    '不应再渲染重复的顶部内核信息卡片',
+  );
 });
 
-await check('渲染层：两块监控独立容错（配额挂了指标仍显示）', async () => {
-  const { byId, sandbox } = await bootRenderer({ quotaError: new Error('quota down') });
-  await until(booted(byId), 40); // 原 flush：等条件成立
-  sandbox.__wisp.showView('runtime');
-  await until(
-    () =>
-      String(byId.get('monitor-quota-hint').textContent || '').includes('拉取失败') &&
-      String(byId.get('monitor-metrics').textContent || '').includes('总调用'),
-    150,
-  ); // 原 flush：等条件成立
+await check('渲染层：控制台在急停态切换为「已急停」并联动安全闸门按钮', async () => {
+  const { byId, sandbox } = await bootRenderer();
+  await until(booted(byId), 40);
 
-  const quotaHint = byId.get('monitor-quota-hint').textContent;
-  assert.ok(quotaHint.includes('拉取失败'), `配额失败应写 hint，实际 ${JSON.stringify(quotaHint)}`);
-  // 指标那边不该被连坐
-  const metricsText = byId.get('monitor-metrics').textContent;
-  assert.ok(metricsText.includes('总调用'), `指标仍应有内容，实际 ${JSON.stringify(metricsText)}`);
+  sandbox.wisp.desktop.status = async () =>
+    ok({
+      lifecycle: 'ready',
+      canControl: true,
+      dataDir: 'D:/tmp',
+      kernel: { halted: true, phase: 'running', pid: 42, bootId: 'b2', revision: 2 },
+      error: null,
+    });
+  sandbox.__wisp.showView('runtime');
+  await until(() => String(byId.get('status-kv').textContent || '').includes('已急停'), 120);
+
+  const kvText = String(byId.get('status-kv').textContent || '');
+  assert.ok(kvText.includes('已急停'), `急停后应显示已急停，实际 ${JSON.stringify(kvText)}`);
+  assert.ok(kvText.includes('42'), `急停后仍应显示 PID，实际 ${JSON.stringify(kvText)}`);
+  assert.strictEqual(byId.get('status-halt').disabled, true, '急停态下「急停」按钮应禁用');
+  assert.strictEqual(byId.get('status-resume').disabled, false, '急停态下「恢复」按钮应可用');
 });
 
 await check('preload 真的能跑起来：每条通道都解析出合法 channel（不是 undefined）', async () => {

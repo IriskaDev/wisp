@@ -24,7 +24,12 @@ import { WispError } from '../kernel/errors.js';
 import { boundTraceText } from '../telemetry/index.js';
 import type { ProviderService } from '../provider-config/service.js';
 import type { Gateway, GatewayRequest, GatewayResult } from './index.js';
-import { AbortError, GatewayTemporaryError } from './index.js';
+import {
+  AbortError,
+  downgradeImagesForTextOnlyModel,
+  GatewayTemporaryError,
+  isExplicitlyTextOnlyModel,
+} from './index.js';
 import {
   buildOpenAiBody,
   buildOpenAiHeaders,
@@ -32,7 +37,9 @@ import {
   deriveChatCompletionsUrl,
   LlmProtocolRegistry,
   parseSseChunks,
+  type IncrementalStreamParser,
   type LlmProtocolAdapter,
+  type ProtocolParsedResult,
 } from './protocol-registry.js';
 
 export {
@@ -106,6 +113,7 @@ interface HttpOutcome {
   readonly status: number;
   readonly body: string;
   readonly contentType: string;
+  readonly parsedStream?: ProtocolParsedResult;
 }
 
 /** 响应体或单个分片超过有界上限时的不可重试网关错误。 */
@@ -216,10 +224,17 @@ export class HttpGateway implements Gateway {
       throw new GatewayTemporaryError(`不支持的协议：${String(record.protocol)}`);
     }
 
+    const cachedModel = record.modelsCache?.models.find((m) => m.id === request.modelId) as
+      | { readonly inputModalities?: readonly ('text' | 'image')[] }
+      | undefined;
+    const effectiveRequest = isExplicitlyTextOnlyModel(cachedModel?.inputModalities)
+      ? { ...request, messages: downgradeImagesForTextOnlyModel(request.messages) }
+      : request;
+
     const httpReq = adapter.buildRequest({
       baseUrl: record.baseUrl,
       apiKey,
-      request,
+      request: effectiveRequest,
     });
 
     // 3 · 发请求，带重试。
@@ -229,6 +244,7 @@ export class HttpGateway implements Gateway {
       httpReq.headers,
       httpReq.body,
       request,
+      adapter,
     );
 
     // 4 · 解析。非 200 一律视为失败并带出可读原因。
@@ -238,12 +254,14 @@ export class HttpGateway implements Gateway {
       );
     }
 
-    const parsed = adapter.parseStream(outcome.body, {
-      status: outcome.status,
-      contentType: outcome.contentType,
-      body: outcome.body,
-      request,
-    });
+    const parsed =
+      outcome.parsedStream ??
+      adapter.parseStream(outcome.body, {
+        status: outcome.status,
+        contentType: outcome.contentType,
+        body: outcome.body,
+        request,
+      });
 
     // 流内错误（例如 Anthropic 200 + event: error）
     if (
@@ -278,6 +296,9 @@ export class HttpGateway implements Gateway {
       ...(typeof parsed.reasoning === 'string' && parsed.reasoning !== ''
         ? { reasoning: parsed.reasoning }
         : {}),
+      ...(typeof parsed.reasoningSignature === 'string' && parsed.reasoningSignature !== ''
+        ? { reasoningSignature: parsed.reasoningSignature }
+        : {}),
     };
   }
 
@@ -299,11 +320,19 @@ export class HttpGateway implements Gateway {
     headers: Record<string, string>,
     body: string,
     request: GatewayRequest,
+    adapter: LlmProtocolAdapter,
   ): Promise<HttpOutcome> {
     let lastError: unknown = null;
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       if (attempt > 0) {
+        if (request.onDelta !== undefined) {
+          try {
+            request.onDelta({ kind: 'reset' });
+          } catch {
+            /* 观测回调异常不影响重试 */
+          }
+        }
         const wait = BASE_BACKOFF_MS * 2 ** (attempt - 1);
         await this.#sleep(wait);
       }
@@ -325,11 +354,24 @@ export class HttpGateway implements Gateway {
         });
         request.onActivity?.();
 
-        const text = await this.#readBounded(response, request.onActivity);
+        const useIncrementalParser =
+          response.status === 200 &&
+          request.onDelta !== undefined &&
+          typeof adapter.createStreamParser === 'function';
+        const streamParser: IncrementalStreamParser | null = useIncrementalParser
+          ? adapter.createStreamParser!(request.onDelta)
+          : null;
+
+        const text = await this.#readBounded(
+          response,
+          request.onActivity,
+          streamParser !== null ? (chunkText) => streamParser.push(chunkText) : undefined,
+        );
         const outcome: HttpOutcome = {
           status: response.status,
           body: text,
           contentType: response.headers.get('content-type') ?? '',
+          ...(streamParser !== null ? { parsedStream: streamParser.finish() } : {}),
         };
 
         // 成功，或不可重试的客户端错误（4xx 非 429）→ 直接返回，由调用方判
@@ -353,7 +395,11 @@ export class HttpGateway implements Gateway {
   }
 
   /** 读响应体，超过上限显式失败并取消读取（禁止静默截断或跳过中间分片）。 */
-  async #readBounded(response: Response, onActivity?: () => void): Promise<string> {
+  async #readBounded(
+    response: Response,
+    onActivity?: () => void,
+    onChunkText?: (chunkText: string) => void,
+  ): Promise<string> {
     const body = response.body;
     if (body === null) {
       const text = await response.text();
@@ -362,11 +408,13 @@ export class HttpGateway implements Gateway {
           `模型服务响应体超过上限（RESPONSE_TOO_LARGE，>${String(this.#maxResponseBytes)} 字节）`,
         );
       }
+      if (text !== '') onChunkText?.(text);
       return text;
     }
 
     const reader = body.getReader();
     const chunks: Uint8Array[] = [];
+    const decoder = onChunkText !== undefined ? new TextDecoder('utf-8') : null;
     let total = 0;
 
     try {
@@ -389,6 +437,14 @@ export class HttpGateway implements Gateway {
           );
         }
         chunks.push(value);
+        if (decoder !== null && onChunkText !== undefined && value.byteLength > 0) {
+          const decoded = decoder.decode(value, { stream: true });
+          if (decoded !== '') onChunkText(decoded);
+        }
+      }
+      if (decoder !== null && onChunkText !== undefined) {
+        const tail = decoder.decode();
+        if (tail !== '') onChunkText(tail);
       }
     } finally {
       await reader.cancel().catch(() => undefined);

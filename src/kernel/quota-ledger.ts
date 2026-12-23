@@ -61,6 +61,8 @@ export interface Usage {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly meter: string;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
 }
 
 export interface ReserveRecord {
@@ -165,6 +167,11 @@ export class QuotaLedger {
   /** 下次追加的绝对写偏移；恢复 / 截尾后必须同步。 */
   #writeOffset = JOURNAL_HEADER.byteLength;
   #hooks: LedgerFaultHooks = {};
+  /** FIFO 写串行链：防止多实体并发 reserve / settle 竞争 #writeOffset 与 #lastSeq 造成覆写或零字节空洞。 */
+  #writeQueue: Promise<void> = Promise.resolve();
+  /** 当前正在进行的底层 write+fsync，用于 close() 安全等待落盘且不与测试故障注入钩子死锁。 */
+  #inFlightIo: Promise<void> | null = null;
+  #closing = false;
 
   private constructor(path: string) {
     this.#path = path;
@@ -372,33 +379,35 @@ export class QuotaLedger {
 
   /** 追加 reserve 并 fsync。返回排好 seq 的最终记录。 */
   async appendReserve(input: ReserveInput): Promise<ReserveRecord> {
-    if (this.#reserveById.has(input.requestId)) {
-      throw new WispError('LEDGER_CORRUPT', `reserve 重复：${input.requestId}`);
-    }
-    const record: ReserveRecord = {
-      schemaVersion: 1,
-      seq: this.#lastSeq + 1,
-      kind: 'reserve',
-      requestId: input.requestId,
-      entityId: input.entityId,
-      providerId: input.providerId,
-      modelId: input.modelId,
-      taskType: input.taskType,
-      rootId: input.rootId,
-      chargeAtMs: input.chargeAtMs,
-      recordAtMs: input.recordAtMs,
-      calls: 1,
-      reservedInputTokens: input.reservedInputTokens,
-      reservedOutputTokens: input.reservedOutputTokens,
-      meter: input.meter,
-      configVersion: input.configVersion,
-      personaFingerprint: input.personaFingerprint,
-    };
+    return await this.#withWriteLock(async () => {
+      if (this.#reserveById.has(input.requestId)) {
+        throw new WispError('LEDGER_CORRUPT', `reserve 重复：${input.requestId}`);
+      }
+      const record: ReserveRecord = {
+        schemaVersion: 1,
+        seq: this.#lastSeq + 1,
+        kind: 'reserve',
+        requestId: input.requestId,
+        entityId: input.entityId,
+        providerId: input.providerId,
+        modelId: input.modelId,
+        taskType: input.taskType,
+        rootId: input.rootId,
+        chargeAtMs: input.chargeAtMs,
+        recordAtMs: input.recordAtMs,
+        calls: 1,
+        reservedInputTokens: input.reservedInputTokens,
+        reservedOutputTokens: input.reservedOutputTokens,
+        meter: input.meter,
+        configVersion: input.configVersion,
+        personaFingerprint: input.personaFingerprint,
+      };
 
-    await this.#append(record);
-    this.#reserves.push(record);
-    this.#reserveById.set(record.requestId, record);
-    return record;
+      await this.#append(record);
+      this.#reserves.push(record);
+      this.#reserveById.set(record.requestId, record);
+      return record;
+    });
   }
 
   /** 追加 settle 并 fsync。调用次数不因任何结算而减少。 */
@@ -408,24 +417,41 @@ export class QuotaLedger {
     usage: Usage | null,
     recordAtMs: number,
   ): Promise<SettleRecord> {
-    if (!this.#reserveById.has(requestId)) {
-      throw new WispError('LEDGER_CORRUPT', `settle 引用未知 reserve：${requestId}`);
+    return await this.#withWriteLock(async () => {
+      if (!this.#reserveById.has(requestId)) {
+        throw new WispError('LEDGER_CORRUPT', `settle 引用未知 reserve：${requestId}`);
+      }
+      if (this.#settles.has(requestId)) {
+        throw new WispError('LEDGER_CORRUPT', `reserve 已结算：${requestId}`);
+      }
+      const record: SettleRecord = {
+        schemaVersion: 1,
+        seq: this.#lastSeq + 1,
+        kind: 'settle',
+        requestId,
+        recordAtMs,
+        resultCode,
+        usage,
+      };
+      await this.#append(record);
+      this.#settles.set(requestId, record);
+      return record;
+    });
+  }
+
+  async #withWriteLock<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.#writeQueue;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#writeQueue = prev.then(() => next);
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
     }
-    if (this.#settles.has(requestId)) {
-      throw new WispError('LEDGER_CORRUPT', `reserve 已结算：${requestId}`);
-    }
-    const record: SettleRecord = {
-      schemaVersion: 1,
-      seq: this.#lastSeq + 1,
-      kind: 'settle',
-      requestId,
-      recordAtMs,
-      resultCode,
-      usage,
-    };
-    await this.#append(record);
-    this.#settles.set(requestId, record);
-    return record;
   }
 
   async #append(record: JournalRecord): Promise<void> {
@@ -435,7 +461,7 @@ export class QuotaLedger {
       });
     }
     const handle = this.#handle;
-    if (handle === null) {
+    if (handle === null || this.#closing) {
       throw new WispError('LEDGER_CORRUPT', '账本未打开');
     }
 
@@ -457,11 +483,21 @@ export class QuotaLedger {
         ? null
         : await this.#hooks.shortWrite(record.kind, record.requestId);
 
+    if (this.#handle === null || this.#closing) {
+      throw new WispError('LEDGER_CORRUPT', '账本未打开');
+    }
+
     try {
       if (shortLen !== null && shortLen > 0) {
         // 物理不完整尾帧：只写一部分（**不 fsync**），模拟写 reserve 中途崩溃
         const partial = frame.subarray(0, Math.min(shortLen, frame.byteLength));
-        await writeAll(handle, partial, this.#writeOffset);
+        const partialIo = writeAll(handle, partial, this.#writeOffset);
+        this.#inFlightIo = partialIo;
+        try {
+          await partialIo;
+        } finally {
+          if (this.#inFlightIo === partialIo) this.#inFlightIo = null;
+        }
         if (this.#hooks.afterShortWrite !== undefined) {
           await this.#hooks.afterShortWrite(record.kind, record.requestId);
         }
@@ -469,9 +505,17 @@ export class QuotaLedger {
         this.#poisoned = new Error('注入短写后写句柄 poisoned');
         throw new WispError('STATE_WRITE_FAILED', '账本注入短写，写句柄 poisoned');
       }
-      await writeAll(handle, frame, this.#writeOffset);
-      // 提交点：fsync 成功返回
-      await handle.sync();
+      const io = (async (): Promise<void> => {
+        await writeAll(handle, frame, this.#writeOffset);
+        // 提交点：fsync 成功返回
+        await handle.sync();
+      })();
+      this.#inFlightIo = io;
+      try {
+        await io;
+      } finally {
+        if (this.#inFlightIo === io) this.#inFlightIo = null;
+      }
       this.#writeOffset += frame.byteLength;
     } catch (err: unknown) {
       if (err instanceof WispError) throw err;
@@ -520,6 +564,11 @@ export class QuotaLedger {
   }
 
   async close(): Promise<void> {
+    this.#closing = true;
+    const inFlight = this.#inFlightIo;
+    if (inFlight !== null) {
+      await inFlight.catch(() => undefined);
+    }
     const handle = this.#handle;
     this.#handle = null;
     if (handle === null) return;
@@ -659,10 +708,22 @@ function decodeSettle(raw: Record<string, unknown>): SettleRecord {
       'settle.usage.outputTokens 非法',
     );
     expect(typeof usageObj['meter'] === 'string', 'settle.usage.meter 非法');
+    if (usageObj['cacheReadTokens'] !== undefined) {
+      expect(isNonNegativeSafeInt(usageObj['cacheReadTokens']), 'settle.usage.cacheReadTokens 非法');
+    }
+    if (usageObj['cacheWriteTokens'] !== undefined) {
+      expect(isNonNegativeSafeInt(usageObj['cacheWriteTokens']), 'settle.usage.cacheWriteTokens 非法');
+    }
     usage = {
       inputTokens: usageObj['inputTokens'] as number,
       outputTokens: usageObj['outputTokens'] as number,
       meter: usageObj['meter'] as string,
+      ...(usageObj['cacheReadTokens'] !== undefined
+        ? { cacheReadTokens: usageObj['cacheReadTokens'] as number }
+        : {}),
+      ...(usageObj['cacheWriteTokens'] !== undefined
+        ? { cacheWriteTokens: usageObj['cacheWriteTokens'] as number }
+        : {}),
     };
   } else if (usageRaw === undefined) {
     throw new WispError('LEDGER_CORRUPT', 'settle.usage 字段缺失');
@@ -679,12 +740,14 @@ function decodeSettle(raw: Record<string, unknown>): SettleRecord {
   };
 }
 
-/** 判断 usage 是否非负安全整数三元组。 */
+/** 判断 usage 是否非负安全整数（及可选缓存字段）。 */
 export function isValidUsage(value: unknown): value is Usage {
   return (
     isPlainObject(value) &&
     isNonNegativeSafeInt(value['inputTokens']) &&
     isNonNegativeSafeInt(value['outputTokens']) &&
-    typeof value['meter'] === 'string'
+    typeof value['meter'] === 'string' &&
+    (value['cacheReadTokens'] === undefined || isNonNegativeSafeInt(value['cacheReadTokens'])) &&
+    (value['cacheWriteTokens'] === undefined || isNonNegativeSafeInt(value['cacheWriteTokens']))
   );
 }

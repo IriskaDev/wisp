@@ -358,12 +358,6 @@ export function makePlayControlHandlers(deps: PlayControlDeps): ReadonlyMap<stri
   handlers.set('play.join', async (params): Promise<Json> => {
     const p = asObject(params);
     const entityId = requireString(p, 'entityId');
-    const pluginId = requireString(p, 'pluginId');
-    const addressParam = p['address'];
-    if (addressParam === undefined) {
-      return { ok: false, reason: 'address-required' };
-    }
-    const address = asObject(addressParam);
     const replaceCurrent = p['replaceCurrent'] === true;
 
     if (deps.entityExists !== undefined && !deps.entityExists(entityId)) {
@@ -375,6 +369,32 @@ export function makePlayControlHandlers(deps: PlayControlDeps): ReadonlyMap<stri
       identityRaw !== undefined && identityRaw !== null && typeof identityRaw === 'object'
         ? (identityRaw as Record<string, unknown>)
         : undefined;
+
+    if (p['useKnownWorld'] === true) {
+      const pluginIdOpt = optionalString(p, 'pluginId');
+      const r = await deps.broker.joinDefaultWorld(entityId, {
+        ...(pluginIdOpt === undefined ? {} : { pluginId: pluginIdOpt }),
+        ...(identity === undefined ? {} : { identity }),
+        replaceCurrent,
+      });
+      return r.ok
+        ? {
+            ok: true,
+            accepted: true,
+            bodyId: r.bodyId,
+            worldKey: r.worldKey,
+            pluginId: r.pluginId,
+            worldLabel: r.worldLabel,
+          }
+        : { ok: false, accepted: false, reason: r.reason, detail: r.detail };
+    }
+
+    const pluginId = requireString(p, 'pluginId');
+    const addressParam = p['address'];
+    if (addressParam === undefined) {
+      return { ok: false, reason: 'address-required' };
+    }
+    const address = asObject(addressParam);
 
     const r = await deps.broker.joinByAddress(entityId, {
       pluginId,

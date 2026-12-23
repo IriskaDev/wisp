@@ -438,9 +438,25 @@
   // 伙伴状态
   // -------------------------------------------------------------------------
 
+  let playJoinBusy = false;
+
   function renderStatus() {
     const list = wisp.byId('play-status');
     clear(list);
+
+    const entityId = selectedEntityId();
+    const hasActivePlay = state.statusGames.some(function (g) {
+      return g.state === 'in-world' || g.state === 'joining' || g.state === 'leaving';
+    });
+    const joinBtn = wisp.maybeById('play-join');
+    if (joinBtn) {
+      joinBtn.disabled = !entityId || hasActivePlay || playJoinBusy;
+      joinBtn.textContent = playJoinBusy ? '正在进入…' : '让它进入世界';
+    }
+    const leaveBtn = wisp.maybeById('play-leave');
+    if (leaveBtn) {
+      leaveBtn.disabled = !entityId || !hasActivePlay;
+    }
 
     if (state.statusGames.length === 0) {
       const li = el('li', 'is-empty');
@@ -675,6 +691,33 @@
     if (entitySelect) {
       entitySelect.addEventListener('change', function () {
         loadStatus(entitySelect.value);
+      });
+    }
+
+    const joinBtn = wisp.maybeById('play-join');
+    if (joinBtn) {
+      joinBtn.addEventListener('click', async function () {
+        const entityId = selectedEntityId();
+        if (!entityId) {
+          setStatusHint('先选一个伙伴', true);
+          return;
+        }
+        if (playJoinBusy) return;
+        playJoinBusy = true;
+        renderStatus();
+        try {
+          const res = wisp.unwrap(await wisp.api.play.join(entityId));
+          const where = res && res.worldLabel ? '（' + res.worldLabel + '）' : '';
+          wisp.toast('已让它进入世界' + where, { kind: 'ok' });
+          await loadStatus(entityId);
+        } catch (err) {
+          const msg = wisp.formatError(err);
+          setStatusHint(msg, true);
+          wisp.toast(msg, { kind: 'danger' });
+        } finally {
+          playJoinBusy = false;
+          renderStatus();
+        }
       });
     }
 

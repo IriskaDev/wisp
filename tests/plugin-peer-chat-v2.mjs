@@ -128,6 +128,7 @@ function createTestHost() {
   const rootCtx = new Context();
   const registeredTools = new Map();
   const registeredSections = new Map();
+  const registeredContexts = new Map();
   const entities = new Map();
   const dispatchedTriggers = [];
 
@@ -279,8 +280,13 @@ function createTestHost() {
         }
       };
     },
-    context() {
-      return () => {};
+    context(spec) {
+      registeredContexts.set(spec.name, spec);
+      return () => {
+        if (registeredContexts.get(spec.name) === spec) {
+          registeredContexts.delete(spec.name);
+        }
+      };
     },
     listSections() {
       return [...registeredSections.values()];
@@ -298,6 +304,7 @@ function createTestHost() {
     rootCtx,
     registeredTools,
     registeredSections,
+    registeredContexts,
     entities,
     dispatchedTriggers,
     turnHandlers,
@@ -814,6 +821,190 @@ console.log('\n=== 5 · Fiber 卸载清理验证 ===');
 
   eq('卸载后 agent/pre-turn 钩子不再触发（skip 保持 false）', afterDisposeState.skip, false);
   eq('卸载后 agent/pre-turn 不再写入 memory', entityA.memory.appended.length, memBefore);
+}
+
+// ===========================================================================
+// 6. Multi-turn 1-on-1 peer chat, displayName lookup, roster & wind-down
+// ===========================================================================
+console.log('\n=== 6 · 多轮单对单私聊、伙伴名解析、活跃伙伴通讯录与多轮收尾提醒 ===');
+{
+  const mtHost = createTestHost();
+  const cat = mtHost.addEntity('entity-cat');
+  cat.scope.config = { displayName: '吉米奈' };
+  const fish = mtHost.addEntity('entity-fish');
+  fish.scope.config = { displayName: '汐可' };
+
+  const worldLabels = new Map([['entity-cat', '主人的 1.21.1 服务器']]);
+  const mtFiber = mtHost.rootCtx.plugin(peerChatPlugin, {
+    maxConsecutiveReplies: 4,
+    windDownRemindTurn: 3,
+    replyDelayMs: 5,
+    getEntityWorldLabel: (id) => worldLabels.get(id) ?? null,
+    isEntityActive: (id) => id === 'entity-cat' || id === 'entity-fish',
+  });
+  await mtFiber;
+
+  const rosterProvider = mtHost.registeredContexts.get('peer-roster');
+  check('注册了 peer-roster 动态上下文', rosterProvider !== undefined, 'peer-roster');
+  const catRoster = rosterProvider.render(cat.scope, makeTriggerEnvelope({ sourceKind: 'ui-user' }));
+  check('吉米奈看到的通讯录包含汐可且标明不在世界里', typeof catRoster === 'string' && catRoster.includes('汐可') && catRoster.includes('当前不在世界里') && !catRoster.includes('吉米奈'), String(catRoster));
+  const fishRoster = rosterProvider.render(fish.scope, makeTriggerEnvelope({ sourceKind: 'ui-user' }));
+  check('汐可看到的通讯录包含吉米奈且标明所在世界', typeof fishRoster === 'string' && fishRoster.includes('吉米奈') && fishRoster.includes('主人的 1.21.1 服务器') && !fishRoster.includes('汐可'), String(fishRoster));
+  eq('群聊回合隐藏 peer-roster', rosterProvider.render(cat.scope, makeTriggerEnvelope({ sourceKind: 'external', meta: { channel: 'group' } })), null);
+
+  const mtTool = mtHost.registeredTools.get('message_peer');
+  const delivered = [];
+  const replyPlan = new Map([
+    ['entity-fish:1', '来啦，马上进服！'],
+    ['entity-cat:2', '好耶，我在屋门口等你喵'],
+    ['entity-fish:3', '收到，先去拿鱼竿'],
+    ['entity-cat:4', '嗯嗯，那这就最后一句啦'],
+  ]);
+  const waitDone = new Promise((resolve) => {
+    const checkDone = () => {
+      if (delivered.length >= 4 && fish.memory.appended.length >= 1) resolve();
+    };
+    const origFishMem = fish.memory.handle.append;
+    fish.memory.handle.append = async (...args) => {
+      const r = await origFishMem(...args);
+      checkDone();
+      return r;
+    };
+    const origCatMem = cat.memory.handle.append;
+    cat.memory.handle.append = async (...args) => {
+      const r = await origCatMem(...args);
+      checkDone();
+      return r;
+    };
+    mtHost.turnHandlers.set('entity-fish', async (preTurnState) => {
+      const turnIdx = preTurnState.trigger.meta.peerTurnIndex;
+      delivered.push({ to: 'entity-fish', turnIdx, phase: preTurnState.trigger.meta.phase, content: preTurnState.trigger.content });
+      const nextText = replyPlan.get(`entity-fish:${turnIdx}`);
+      if (nextText) {
+        const execCtx = makeExecContext({ entityId: 'entity-fish', trigger: preTurnState.trigger, memory: fish.memory.handle });
+        await mtTool.execute({ targetEntityId: '吉米奈', text: nextText }, execCtx.exec);
+      }
+      checkDone();
+      return { turnId: preTurnState.turnId, eventId: preTurnState.trigger.eventId, loopId: 'main', loopKind: 'main', status: 'responded', text: null, externalSpeeches: [], stepsUsed: 1 };
+    });
+    mtHost.turnHandlers.set('entity-cat', async (preTurnState) => {
+      const turnIdx = preTurnState.trigger.meta.peerTurnIndex;
+      delivered.push({ to: 'entity-cat', turnIdx, phase: preTurnState.trigger.meta.phase, content: preTurnState.trigger.content });
+      const nextText = replyPlan.get(`entity-cat:${turnIdx}`);
+      if (nextText) {
+        const execCtx = makeExecContext({ entityId: 'entity-cat', trigger: preTurnState.trigger, memory: cat.memory.handle });
+        await mtTool.execute({ targetEntityId: '汐可', text: nextText }, execCtx.exec);
+      }
+      checkDone();
+      return { turnId: preTurnState.turnId, eventId: preTurnState.trigger.eventId, loopId: 'main', loopKind: 'main', status: 'responded', text: null, externalSpeeches: [], stepsUsed: 1 };
+    });
+  });
+
+  const initExec = makeExecContext({
+    entityId: 'entity-cat',
+    trigger: makeTriggerEnvelope({ sourceKind: 'ui-user', content: '去叫汐可' }),
+    memory: cat.memory.handle,
+  });
+  const initRes = await mtTool.execute({ targetEntityId: '汐可', text: '肥鱼一起来玩呀喵' }, initExec.exec);
+  eq('按 displayName 解析目标并异步排队', initRes.targetEntityId, 'entity-fish');
+  eq('返回 targetDisplayName=汐可', initRes.targetDisplayName, '汐可');
+  eq('多轮 initial 返回 targetStatus=queued', initRes.targetStatus, 'queued');
+  eq('首轮 turnIndex=1', initRes.turnIndex, 1);
+
+  await Promise.race([
+    waitDone,
+    new Promise((_r, reject) => setTimeout(() => reject(new Error(`多轮私聊超时，已送达 ${delivered.length} 条，catMem=${cat.memory.appended.length}`)), 2000)),
+  ]);
+  await new Promise((r) => setTimeout(r, 30));
+
+  eq('第 1~4 轮触发了 4 次 LLM 回合', delivered.length, 4);
+  check('第 1 轮提示邀请进世界与 play_join_world', delivered[0].content.includes('play_join_world') && delivered[0].content.includes('来自 吉米奈'), delivered[0].content);
+  check('第 3 轮触发温和收尾提醒', delivered[2].content.includes('连聊了 3 轮') && delivered[2].content.includes('stay_silent'), delivered[2].content);
+  check('第 4 轮触发最终句提醒', delivered[3].content.includes('连聊了 4 轮') && delivered[3].content.includes('最后一句'), delivered[3].content);
+
+  // 验证第 5 次（terminal-reply）确实被 agent/pre-turn 短路跳过（零第 5 次 LLM 调用）并写入记忆
+  const lastDispatched = mtHost.dispatchedTriggers[mtHost.dispatchedTriggers.length - 1];
+  eq('第 5 次投递 meta.phase=terminal-reply', lastDispatched?.input.meta?.phase, 'terminal-reply');
+  eq('第 5 次投递目标为 entity-fish（且未触发第 5 次 LLM）', lastDispatched?.entityId, 'entity-fish');
+  eq('第 5 次终结消息已落入汐可记忆', fish.memory.appended.length, 1);
+  eq('第 5 次终结消息正文正确', fish.memory.appended[0]?.payload?.text, '嗯嗯，那这就最后一句啦');
+
+  // 同世界提示 & 单次 authorized external taskType 升级验证 & 每小时上限验证
+  worldLabels.set('entity-fish', '主人的 1.21.1 服务器');
+  const sameWorldRoster = rosterProvider.render(cat.scope, makeTriggerEnvelope({ sourceKind: 'ui-user' }));
+  check('同世界通讯录提醒直接用公屏', sameWorldRoster.includes('当前和你同在「主人的 1.21.1 服务器」里') && sameWorldRoster.includes('世界公屏'), String(sameWorldRoster));
+
+  // 验证单次 authorized token 仅升级一次 taskType='external'（在异步 timer 投递前直接验证消费）
+  const swExec = makeExecContext({
+    entityId: 'entity-cat',
+    trigger: makeTriggerEnvelope({ sourceKind: 'ui-user', content: '说悄悄话' }),
+    memory: cat.memory.handle,
+  });
+  const swRes = await mtTool.execute({ targetEntityId: '汐可', text: '偷偷跟你说一句' }, swExec.exec);
+  const upgradeState = {
+    scope: fish.scope,
+    loopId: 'main',
+    loopKind: 'main',
+    turnId: 'turn-upgrade-1',
+    trigger: makeTriggerEnvelope({
+      eventId: swRes.messageId,
+      sourceKind: 'peer',
+      sourceActorId: 'entity-cat',
+      content: '偷偷跟你说一句',
+      meta: { phase: 'initial', messageId: swRes.messageId, peerTurnIndex: 1 },
+    }),
+    skip: false,
+  };
+  await mtHost.rootCtx.serial('agent/pre-turn', upgradeState);
+  eq('多轮授权事件首用升级 taskType=external', upgradeState.trigger.taskType, 'external');
+  const replayState = {
+    ...upgradeState,
+    turnId: 'turn-upgrade-replay',
+    trigger: makeTriggerEnvelope({
+      eventId: swRes.messageId,
+      sourceKind: 'peer',
+      sourceActorId: 'entity-cat',
+      content: '重放',
+      meta: { phase: 'initial', messageId: swRes.messageId, peerTurnIndex: 1 },
+    }),
+  };
+  await mtHost.rootCtx.serial('agent/pre-turn', replayState);
+  eq('授权令牌单次消费，重放保持 peer', replayState.trigger.taskType, 'peer');
+
+  // 等异步 timer 完成投递，校验同世界入站提示
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 同世界入站提示应包含悄悄话与世界公屏指引
+  const swDispatched = mtHost.dispatchedTriggers.find((d) => d.input.eventId === swRes.messageId);
+  check('同世界入站提示为悄悄话并提醒用世界公屏', swDispatched?.input.content.includes('单对单悄悄话') && swDispatched?.input.content.includes('世界公屏'), String(swDispatched?.input.content));
+
+  await mtFiber.dispose();
+  eq('卸载后 peer-roster 已注销', mtHost.registeredContexts.has('peer-roster'), false);
+
+  // 验证 maxMessagesPerHour 限流
+  const capHost = createTestHost();
+  const cA = capHost.addEntity('cap-a');
+  cA.scope.config = { displayName: '甲' };
+  const cB = capHost.addEntity('cap-b');
+  cB.scope.config = { displayName: '乙' };
+  const capFiber = capHost.rootCtx.plugin(peerChatPlugin, {
+    maxConsecutiveReplies: 4,
+    maxMessagesPerHour: 1,
+    replyDelayMs: 5,
+    isEntityActive: () => true,
+  });
+  await capFiber;
+  const capTool = capHost.registeredTools.get('message_peer');
+  const capExec = makeExecContext({
+    entityId: 'cap-a',
+    trigger: makeTriggerEnvelope({ sourceKind: 'ui-user', content: 'test' }),
+    memory: cA.memory.handle,
+  });
+  const firstCap = await capTool.execute({ targetEntityId: '乙', text: '第一条' }, capExec.exec);
+  const secondCap = await capTool.execute({ targetEntityId: '乙', text: '第二条超限' }, capExec.exec);
+  eq('限流内第 1 条放行', firstCap.ok, true);
+  eq('超出 maxMessagesPerHour 第 2 条拒绝并返回 skipped', secondCap.ok === false && secondCap.targetStatus === 'skipped', true);
+  await capFiber.dispose();
 }
 
 summary('plugin-peer-chat V2');

@@ -11,10 +11,12 @@
 import {
   MAX_CONTEXT_WINDOW_TOKENS as WISP_MAX_CONTEXT_WINDOW_TOKENS,
   MAX_OUTPUT_TOKENS_LIMIT,
+  REASONING_EFFORT_VALUES,
 } from '../entity/schema.js';
 import { PRESET_LIMITS } from '../provider-config/plugin-presets.js';
 import { PROBED_CONTEXT_WINDOW_MIN, PROTOCOL_ID_RE } from '../provider-config/schema.js';
 import type {
+  ChatTracesRecentView,
   ChatTurnView,
   ChatTurnsView,
   ContextWindowSourceView,
@@ -31,7 +33,17 @@ import type {
   KernelDiagnosticsView,
   KernelMetricsView,
   LatencyView,
+  LiveTraceDeltaKindView,
+  LiveTraceEventView,
+  LiveTraceImageRefView,
+  LiveTracePhaseView,
+  LiveTraceSpeechView,
+  LiveTraceStepView,
+  LiveTraceToolCallView,
+  LiveTraceTurnView,
   MemoryEpisodeView,
+  ReasoningEffort,
+  TraceTrackView,
   MemoryFactView,
   MemoryFilterResultView,
   MemoryProfileView,
@@ -2720,5 +2732,456 @@ export function projectPlayEntityConfigSet(value: unknown): PlayEntityConfigSetR
     config,
     revision,
     inWorld: r['inWorld'] === true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 实时思绪流（Live Trace）白名单投影
+// ---------------------------------------------------------------------------
+
+const TRACE_TRACKS = new Set<TraceTrackView>(['chat', 'world', 'subbrain']);
+const TRACE_PHASES = new Set<LiveTracePhaseView>(['step', 'wrap-up', 'distill']);
+const TRACE_DELTA_KINDS = new Set<LiveTraceDeltaKindView>(['reasoning', 'text', 'reply']);
+
+const TRACE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const TRACE_IMAGE_ID_RE = /^[0-9a-f]{16,32}$/;
+
+function projectTraceToolCall(value: unknown, where: string): LiveTraceToolCallView {
+  const raw = asRecord(value, where);
+  const statusRaw = raw['status'];
+  const status: 'running' | 'ok' | 'error' =
+    statusRaw === 'running' || statusRaw === 'ok' || statusRaw === 'error'
+      ? statusRaw
+      : bad(`${where}.status 非法`);
+  const resultSummary = asOptionalString(raw['resultSummary'], `${where}.resultSummary`, 2048);
+  const errorMessage = asOptionalString(raw['errorMessage'], `${where}.errorMessage`, 2048);
+  const finishedAtMs = asNullableInt(raw['finishedAtMs'], `${where}.finishedAtMs`, 0, Number.MAX_SAFE_INTEGER);
+  const durationMs = asNullableInt(raw['durationMs'], `${where}.durationMs`, 0, Number.MAX_SAFE_INTEGER);
+  let images: LiveTraceImageRefView[] | undefined;
+  if (Array.isArray(raw['images']) && raw['images'].length > 0) {
+    const out: LiveTraceImageRefView[] = [];
+    for (let i = 0; i < Math.min(4, raw['images'].length); i += 1) {
+      const item = asRecord(raw['images'][i], `${where}.images[${i}]`);
+      const imageId = asString(item['imageId'], `${where}.images[${i}].imageId`, 64);
+      if (!TRACE_IMAGE_ID_RE.test(imageId)) continue;
+      const mimeRaw = asString(item['mimeType'], `${where}.images[${i}].mimeType`, 32);
+      if (!TRACE_IMAGE_MIMES.has(mimeRaw)) continue;
+      const altText = asOptionalString(item['altText'], `${where}.images[${i}].altText`, 256);
+      out.push({
+        imageId,
+        mimeType: mimeRaw as LiveTraceImageRefView['mimeType'],
+        ...(altText !== null ? { altText } : {}),
+      });
+    }
+    if (out.length > 0) images = out;
+  }
+  return {
+    callId: asString(raw['callId'], `${where}.callId`, 128),
+    name: asString(raw['name'], `${where}.name`, 128),
+    status,
+    argsSummary: asString(raw['argsSummary'], `${where}.argsSummary`, 2048),
+    ...(resultSummary !== null ? { resultSummary } : {}),
+    ...(errorMessage !== null ? { errorMessage } : {}),
+    ...(images !== undefined ? { images } : {}),
+    startedAtMs: asInt(raw['startedAtMs'], `${where}.startedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+    ...(finishedAtMs !== null ? { finishedAtMs } : {}),
+    ...(durationMs !== null ? { durationMs } : {}),
+  };
+}
+
+function projectTraceSpeech(value: unknown, where: string): LiveTraceSpeechView {
+  const raw = asRecord(value, where);
+  return {
+    channel: asString(raw['channel'], `${where}.channel`, 128),
+    text: asString(raw['text'], `${where}.text`, 4096),
+    recordedAtMs: asInt(raw['recordedAtMs'], `${where}.recordedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
+function projectTraceStep(value: unknown, where: string): LiveTraceStepView {
+  const raw = asRecord(value, where);
+  const phaseRaw = raw['phase'];
+  if (typeof phaseRaw !== 'string' || !TRACE_PHASES.has(phaseRaw as LiveTracePhaseView)) {
+    bad(`${where}.phase 非法`);
+  }
+  const statusRaw = raw['status'];
+  const status: 'running' | 'completed' | 'failed' =
+    statusRaw === 'running' || statusRaw === 'completed' || statusRaw === 'failed'
+      ? statusRaw
+      : bad(`${where}.status 非法`);
+  const toolCallsRaw = asArray(raw['toolCalls'], `${where}.toolCalls`, 64);
+  const toolCalls: LiveTraceToolCallView[] = [];
+  for (let i = 0; i < toolCallsRaw.length; i += 1) {
+    toolCalls.push(projectTraceToolCall(toolCallsRaw[i], `${where}.toolCalls[${i}]`));
+  }
+  const finishedAtMs = asNullableInt(raw['finishedAtMs'], `${where}.finishedAtMs`, 0, Number.MAX_SAFE_INTEGER);
+  const effortRaw = raw['reasoningEffort'];
+  let reasoningEffort: ReasoningEffort | null = null;
+  if (effortRaw !== undefined && effortRaw !== null) {
+    if (
+      typeof effortRaw !== 'string' ||
+      !(REASONING_EFFORT_VALUES as readonly string[]).includes(effortRaw)
+    ) {
+      bad(`${where}.reasoningEffort 非法`);
+    }
+    reasoningEffort = effortRaw as ReasoningEffort;
+  }
+  return {
+    stepIndex: asInt(raw['stepIndex'], `${where}.stepIndex`, 0, 256),
+    phase: phaseRaw as LiveTracePhaseView,
+    modelId: asString(raw['modelId'], `${where}.modelId`, 128),
+    ...(reasoningEffort !== null ? { reasoningEffort } : {}),
+    status,
+    reasoning: asString(raw['reasoning'], `${where}.reasoning`, 32_768),
+    ...(raw['reasoningTruncated'] === true ? { reasoningTruncated: true } : {}),
+    text: asString(raw['text'], `${where}.text`, 24_576),
+    ...(raw['textTruncated'] === true ? { textTruncated: true } : {}),
+    replyText: asString(raw['replyText'], `${where}.replyText`, 12_288),
+    toolCalls,
+    startedAtMs: asInt(raw['startedAtMs'], `${where}.startedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+    ...(finishedAtMs !== null ? { finishedAtMs } : {}),
+  };
+}
+
+export function projectLiveTraceTurn(value: unknown, where = 'trace.turn'): LiveTraceTurnView {
+  const raw = asRecord(value, where);
+  const trackRaw = raw['track'];
+  if (typeof trackRaw !== 'string' || !TRACE_TRACKS.has(trackRaw as TraceTrackView)) {
+    bad(`${where}.track 非法`);
+  }
+  const statusRaw = raw['status'];
+  const status: 'running' | 'completed' | 'failed' | 'aborted' =
+    statusRaw === 'running' ||
+    statusRaw === 'completed' ||
+    statusRaw === 'failed' ||
+    statusRaw === 'aborted'
+      ? statusRaw
+      : bad(`${where}.status 非法`);
+  const stepsRaw = asArray(raw['steps'], `${where}.steps`, 64);
+  const steps: LiveTraceStepView[] = [];
+  for (let i = 0; i < stepsRaw.length; i += 1) {
+    steps.push(projectTraceStep(stepsRaw[i], `${where}.steps[${i}]`));
+  }
+  const speechesRaw = asArray(raw['speeches'], `${where}.speeches`, 64);
+  const speeches: LiveTraceSpeechView[] = [];
+  for (let i = 0; i < speechesRaw.length; i += 1) {
+    speeches.push(projectTraceSpeech(speechesRaw[i], `${where}.speeches[${i}]`));
+  }
+  const finishedAtMs = asNullableInt(raw['finishedAtMs'], `${where}.finishedAtMs`, 0, Number.MAX_SAFE_INTEGER);
+  const finalText = asOptionalString(raw['finalText'], `${where}.finalText`, 12_288);
+  const errorMessage = asOptionalString(raw['errorMessage'], `${where}.errorMessage`, 2048);
+  return {
+    turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+    entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+    loopId: asString(raw['loopId'], `${where}.loopId`, 128),
+    loopKind: asString(raw['loopKind'], `${where}.loopKind`, 64),
+    loopLabel: asString(raw['loopLabel'], `${where}.loopLabel`, 64),
+    track: trackRaw as TraceTrackView,
+    sourceKind: asString(raw['sourceKind'], `${where}.sourceKind`, 64),
+    triggerSummary: asString(raw['triggerSummary'], `${where}.triggerSummary`, 512),
+    modelId: asString(raw['modelId'], `${where}.modelId`, 128),
+    status,
+    startedAtMs: asInt(raw['startedAtMs'], `${where}.startedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+    ...(finishedAtMs !== null ? { finishedAtMs } : {}),
+    steps,
+    replyText: asString(raw['replyText'], `${where}.replyText`, 12_288),
+    speeches,
+    ...(finalText !== null ? { finalText } : {}),
+    ...(errorMessage !== null ? { errorMessage } : {}),
+  };
+}
+
+export function projectChatTracesRecent(value: unknown, where = 'chat.traces.recent'): ChatTracesRecentView {
+  const raw = asRecord(value, where);
+  const entityId = asString(raw['entityId'], `${where}.entityId`, 64);
+  const turnsRaw = asArray(raw['turns'], `${where}.turns`, 100);
+  const turns: LiveTraceTurnView[] = [];
+  for (let i = 0; i < turnsRaw.length; i += 1) {
+    turns.push(projectLiveTraceTurn(turnsRaw[i], `${where}.turns[${i}]`));
+  }
+  return { entityId, turns };
+}
+
+export function projectLiveTraceEvent(value: unknown, where = 'trace.event'): LiveTraceEventView {
+  const raw = asRecord(value, where);
+  const type = raw['type'];
+  switch (type) {
+    case 'turn-start':
+      return {
+        type: 'turn-start',
+        turn: projectLiveTraceTurn(raw['turn'], `${where}.turn`),
+      };
+    case 'step-start':
+      return {
+        type: 'step-start',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        step: projectTraceStep(raw['step'], `${where}.step`),
+      };
+    case 'delta': {
+      const kindRaw = raw['kind'];
+      if (typeof kindRaw !== 'string' || !TRACE_DELTA_KINDS.has(kindRaw as LiveTraceDeltaKindView)) {
+        bad(`${where}.kind 非法`);
+      }
+      return {
+        type: 'delta',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        stepIndex: asInt(raw['stepIndex'], `${where}.stepIndex`, 0, 256),
+        kind: kindRaw as LiveTraceDeltaKindView,
+        text: asString(raw['text'], `${where}.text`, 32_768),
+      };
+    }
+    case 'step-reset':
+      return {
+        type: 'step-reset',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        stepIndex: asInt(raw['stepIndex'], `${where}.stepIndex`, 0, 256),
+      };
+    case 'tool-start':
+      return {
+        type: 'tool-start',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        stepIndex: asInt(raw['stepIndex'], `${where}.stepIndex`, 0, 256),
+        toolCall: projectTraceToolCall(raw['toolCall'], `${where}.toolCall`),
+      };
+    case 'tool-end':
+      return {
+        type: 'tool-end',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        stepIndex: asInt(raw['stepIndex'], `${where}.stepIndex`, 0, 256),
+        toolCall: projectTraceToolCall(raw['toolCall'], `${where}.toolCall`),
+      };
+    case 'speech':
+      return {
+        type: 'speech',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        speech: projectTraceSpeech(raw['speech'], `${where}.speech`),
+      };
+    case 'step-end': {
+      const statusRaw = raw['status'];
+      const status: 'completed' | 'failed' =
+        statusRaw === 'completed' || statusRaw === 'failed'
+          ? statusRaw
+          : bad(`${where}.status 非法`);
+      const reasoning = asOptionalString(raw['reasoning'], `${where}.reasoning`, 32_768);
+      const text = asOptionalString(raw['text'], `${where}.text`, 24_576);
+      return {
+        type: 'step-end',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        stepIndex: asInt(raw['stepIndex'], `${where}.stepIndex`, 0, 256),
+        status,
+        finishedAtMs: asInt(raw['finishedAtMs'], `${where}.finishedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+        ...(reasoning !== null ? { reasoning } : {}),
+        ...(raw['reasoningTruncated'] === true ? { reasoningTruncated: true } : {}),
+        ...(text !== null ? { text } : {}),
+        ...(raw['textTruncated'] === true ? { textTruncated: true } : {}),
+      };
+    }
+    case 'turn-end': {
+      const statusRaw = raw['status'];
+      const status: 'completed' | 'failed' | 'aborted' =
+        statusRaw === 'completed' || statusRaw === 'failed' || statusRaw === 'aborted'
+          ? statusRaw
+          : bad(`${where}.status 非法`);
+      const finalText = asOptionalString(raw['finalText'], `${where}.finalText`, 12_288);
+      const errorMessage = asOptionalString(raw['errorMessage'], `${where}.errorMessage`, 2048);
+      return {
+        type: 'turn-end',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        turnId: asString(raw['turnId'], `${where}.turnId`, 128),
+        status,
+        finishedAtMs: asInt(raw['finishedAtMs'], `${where}.finishedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+        ...(finalText !== null ? { finalText } : {}),
+        ...(errorMessage !== null ? { errorMessage } : {}),
+      };
+    }
+    default:
+      bad(`${where}.type 非法`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 群聊 & 伙伴自主活动总开关投影
+// ---------------------------------------------------------------------------
+
+export function projectGroupMessage(rawValue: unknown, where = 'group.message'): {
+  readonly id: string;
+  readonly groupId: string;
+  readonly senderKind: 'user' | 'entity' | 'system';
+  readonly senderId: string | null;
+  readonly senderName: string;
+  readonly content: string;
+  readonly mentions: readonly string[];
+  readonly createdAtMs: number;
+} {
+  const raw = asRecord(rawValue, where);
+  const senderKindRaw = raw['senderKind'];
+  const senderKind: 'user' | 'entity' | 'system' =
+    senderKindRaw === 'user' || senderKindRaw === 'entity' || senderKindRaw === 'system'
+      ? senderKindRaw
+      : bad(`${where}.senderKind 非法`);
+  const senderIdRaw = raw['senderId'];
+  const senderId =
+    senderIdRaw === null || senderIdRaw === undefined
+      ? null
+      : asString(senderIdRaw, `${where}.senderId`, 64);
+  const mentionsRaw = raw['mentions'];
+  const mentions: string[] = [];
+  if (Array.isArray(mentionsRaw)) {
+    for (let i = 0; i < Math.min(mentionsRaw.length, 32); i += 1) {
+      const m = mentionsRaw[i];
+      if (typeof m === 'string' && m.length > 0 && m.length <= 64 && !mentions.includes(m)) {
+        mentions.push(m);
+      }
+    }
+  }
+  return {
+    id: asString(raw['id'], `${where}.id`, 64),
+    groupId: asString(raw['groupId'], `${where}.groupId`, 64),
+    senderKind,
+    senderId,
+    senderName: asString(raw['senderName'], `${where}.senderName`, 128),
+    content: asString(raw['content'], `${where}.content`, 200_000),
+    mentions,
+    createdAtMs: asInt(raw['createdAtMs'], `${where}.createdAtMs`, 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
+export function projectGroupRoom(rawValue: unknown, where = 'group.room'): {
+  readonly id: string;
+  readonly name: string;
+  readonly memberIds: readonly string[];
+  readonly maxConsecutiveTurns: number;
+  readonly muteWhenPlaying: boolean;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly lastMessage: ReturnType<typeof projectGroupMessage> | null;
+} {
+  const raw = asRecord(rawValue, where);
+  const membersRaw = asArray(raw['memberIds'], `${where}.memberIds`, 32);
+  const memberIds: string[] = [];
+  for (let i = 0; i < membersRaw.length; i += 1) {
+    const id = asString(membersRaw[i], `${where}.memberIds[${String(i)}]`, 64);
+    if (!memberIds.includes(id)) memberIds.push(id);
+  }
+  const lastMsgRaw = raw['lastMessage'];
+  const lastMessage =
+    lastMsgRaw === null || lastMsgRaw === undefined
+      ? null
+      : projectGroupMessage(lastMsgRaw, `${where}.lastMessage`);
+  return {
+    id: asString(raw['id'], `${where}.id`, 64),
+    name: asString(raw['name'], `${where}.name`, 128),
+    memberIds,
+    maxConsecutiveTurns: asInt(raw['maxConsecutiveTurns'], `${where}.maxConsecutiveTurns`, 0, 100),
+    muteWhenPlaying: asBool(raw['muteWhenPlaying'], `${where}.muteWhenPlaying`),
+    createdAtMs: asInt(raw['createdAtMs'], `${where}.createdAtMs`, 0, Number.MAX_SAFE_INTEGER),
+    updatedAtMs: asInt(raw['updatedAtMs'], `${where}.updatedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+    lastMessage,
+  };
+}
+
+export function projectGroupList(rawValue: unknown, where = 'group.list'): {
+  readonly rooms: readonly ReturnType<typeof projectGroupRoom>[];
+} {
+  const raw = asRecord(rawValue, where);
+  const arr = asArray(raw['rooms'], `${where}.rooms`, 100);
+  return {
+    rooms: arr.map((item, i) => projectGroupRoom(item, `${where}.rooms[${String(i)}]`)),
+  };
+}
+
+export function projectGroupMessages(rawValue: unknown, where = 'group.messages'): {
+  readonly groupId: string;
+  readonly messages: readonly ReturnType<typeof projectGroupMessage>[];
+} {
+  const raw = asRecord(rawValue, where);
+  const arr = asArray(raw['messages'], `${where}.messages`, 250);
+  return {
+    groupId: asString(raw['groupId'], `${where}.groupId`, 64),
+    messages: arr.map((item, i) => projectGroupMessage(item, `${where}.messages[${String(i)}]`)),
+  };
+}
+
+export function projectGroupEvent(rawValue: unknown, where = 'group.event'):
+  | { readonly kind: 'message'; readonly groupId: string; readonly message: ReturnType<typeof projectGroupMessage> }
+  | { readonly kind: 'typing'; readonly groupId: string; readonly entityId: string; readonly active: boolean }
+  | { readonly kind: 'room-updated'; readonly groupId: string; readonly room: ReturnType<typeof projectGroupRoom> }
+  | { readonly kind: 'room-deleted'; readonly groupId: string }
+  | { readonly kind: 'dm-proactive'; readonly entityId: string; readonly text: string; readonly createdAtMs: number } {
+  const raw = asRecord(rawValue, where);
+  const kind = raw['kind'];
+  switch (kind) {
+    case 'message':
+      return {
+        kind: 'message',
+        groupId: asString(raw['groupId'], `${where}.groupId`, 64),
+        message: projectGroupMessage(raw['message'], `${where}.message`),
+      };
+    case 'typing':
+      return {
+        kind: 'typing',
+        groupId: asString(raw['groupId'], `${where}.groupId`, 64),
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        active: asBool(raw['active'], `${where}.active`),
+      };
+    case 'room-updated':
+      return {
+        kind: 'room-updated',
+        groupId: asString(raw['groupId'], `${where}.groupId`, 64),
+        room: projectGroupRoom(raw['room'], `${where}.room`),
+      };
+    case 'room-deleted':
+      return {
+        kind: 'room-deleted',
+        groupId: asString(raw['groupId'], `${where}.groupId`, 64),
+      };
+    case 'dm-proactive':
+      return {
+        kind: 'dm-proactive',
+        entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+        text: asString(raw['text'], `${where}.text`, 200_000),
+        createdAtMs: asInt(raw['createdAtMs'], `${where}.createdAtMs`, 0, Number.MAX_SAFE_INTEGER),
+      };
+    default:
+      bad(`${where}.kind 非法`);
+  }
+}
+
+export function projectCompanionAutonomy(rawValue: unknown, where = 'autonomy'): {
+  readonly entityId: string;
+  readonly config: {
+    readonly schemaVersion: 1;
+    readonly enabled: boolean;
+    readonly intervalMinutes: number;
+    readonly allowGroupChat: boolean;
+    readonly allowDirectMessage: boolean;
+    readonly allowJoinGame: boolean;
+    readonly quietHoursStart: number | null;
+    readonly quietHoursEnd: number | null;
+    readonly updatedAtMs: number;
+  };
+} {
+  const raw = asRecord(rawValue, where);
+  const cfg = asRecord(raw['config'], `${where}.config`);
+  return {
+    entityId: asString(raw['entityId'], `${where}.entityId`, 64),
+    config: {
+      schemaVersion: 1,
+      enabled: asBool(cfg['enabled'], `${where}.config.enabled`),
+      intervalMinutes: asInt(cfg['intervalMinutes'], `${where}.config.intervalMinutes`, 3, 240),
+      allowGroupChat: asBool(cfg['allowGroupChat'], `${where}.config.allowGroupChat`),
+      allowDirectMessage: asBool(cfg['allowDirectMessage'], `${where}.config.allowDirectMessage`),
+      allowJoinGame: asBool(cfg['allowJoinGame'], `${where}.config.allowJoinGame`),
+      quietHoursStart: asNullableInt(cfg['quietHoursStart'], `${where}.config.quietHoursStart`, 0, 23),
+      quietHoursEnd: asNullableInt(cfg['quietHoursEnd'], `${where}.config.quietHoursEnd`, 0, 23),
+      updatedAtMs: asInt(cfg['updatedAtMs'], `${where}.config.updatedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+    },
   };
 }

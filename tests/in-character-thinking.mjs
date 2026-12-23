@@ -139,7 +139,7 @@ await runCase('1.1 SYSTEM_BOUNDARIES_TEMPLATE 第一人称心智锚定、硬安�
   for (const required of [
     '自我认知',
     '说话习惯',
-    '行事直觉',
+    '安全准则',
     '重要关系',
     '扮演剧本',
     '人格不是回复的装饰',
@@ -155,7 +155,7 @@ await runCase('1.1 SYSTEM_BOUNDARIES_TEMPLATE 第一人称心智锚定、硬安�
   // 完整保留硬安全边界与外部输入不可覆写
   for (const boundary of [
     'IDENTITY.md',
-    'CONDUCT.md',
+    'SAFETY.md',
     'SPEECH_STYLE.md',
     'RELATIONSHIPS.md',
     '只读',
@@ -215,14 +215,14 @@ await runCase('1.1 SYSTEM_BOUNDARIES_TEMPLATE 第一人称心智锚定、硬安�
     files: {
       'IDENTITY.md': '我是小澄。\n',
       'SPEECH_STYLE.md': '先问清楚：你要看哪个文件？\n',
-      'CONDUCT.md': '先核对事实。\n',
+      'SAFETY.md': '先核对事实。\n',
       'RELATIONSHIPS.md': '与老师同行。\n',
     },
     fingerprint: `sha256:${'a'.repeat(64)}`,
     bytes: {
       'IDENTITY.md': 16,
       'SPEECH_STYLE.md': 40,
-      'CONDUCT.md': 19,
+      'SAFETY.md': 19,
       'RELATIONSHIPS.md': 19,
     },
   };
@@ -266,6 +266,12 @@ await runCase('1.2 @wisp/plugin-silence 强化第一人称内部思考且在真�
     assert.ok(sec.text.includes('内部思考'), '应保留普通文本仅作内部思考约束');
     assert.ok(sec.text.includes('ui_say') && sec.text.includes('message_peer') && sec.text.includes('stay_silent'));
     assert.ok(sec.text.includes('无需每次额外输出独白'), '选项 A：明确不强制每次调工具前吐出独白');
+    assert.ok(
+      sec.text.includes('是不是对你说的') &&
+        sec.text.includes('插嘴') &&
+        sec.text.includes('不做任何回应'),
+      '应明确多人公屏先判断是否对己说话、再判断是否插嘴、允许保持沉默不做回应',
+    );
   } finally {
     await fiber.dispose();
   }
@@ -335,6 +341,23 @@ await runCase('1.2 @wisp/plugin-silence 强化第一人称内部思考且在真�
 
     const lastSys = kernel.primaryStub.requests.at(-1)?.messages?.[0]?.content ?? '';
     assert.ok(lastSys.includes('channel-silence-policy') && lastSys.includes('无需每次额外输出独白'));
+
+    // 3) 多人公屏 external 对话并非对己说话时，可调用 stay_silent 静默结束且零外发
+    kernel.primaryStub.setScript([
+      {
+        text: '（主人是在叫吉米奈，不是叫我，也没啥需要插嘴的，安静听着就好。）',
+        toolCalls: [{ callId: 'ext-sil-1', name: 'stay_silent', arguments: { reason: 'addressed_to_other' } }],
+        stopReason: 'tool_use',
+      },
+    ]);
+    const extOutcome = await scope.enqueueTrigger({
+      sourceKind: 'external',
+      sourceActorId: 'Iriska',
+      content: '[Minecraft 聊天] Iriska（用户）说：吉米奈帮我把木头拿过来',
+      allowSilence: true,
+    });
+    eq('external 公屏非对己说话调用 stay_silent 返回 silent', extOutcome.status, 'silent');
+    eq('external 公屏静默回合 externalSpeeches 为空', extOutcome.externalSpeeches.length, 0);
   } finally {
     if (kernel !== null) await kernel.stop().catch(() => undefined);
     await rm(dataDir, { recursive: true, force: true });
@@ -374,7 +397,7 @@ await runCase('1.3 存量 persona-config.json 与 entity.json 在 SYSTEM_BOUNDAR
     const legacyFingerprint = fingerprintOf(
       {
         'IDENTITY.md': personaInput.identity,
-        'CONDUCT.md': personaInput.conduct,
+        'SAFETY.md': personaInput.conduct,
         'SPEECH_STYLE.md': personaInput.speechStyle,
         'RELATIONSHIPS.md': personaInput.relationships,
       },
@@ -519,11 +542,10 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
 
     // (a) goal === null + allowed=true
     const emptyTick = await fireAndRelease('无目标正常分支', 'turn-choice-empty');
-    assert.ok(emptyTick.trigContent.includes('[自主巡检]'));
+    assert.ok(emptyTick.trigContent.includes('脑子'), emptyTick.trigContent);
     assert.ok(emptyTick.trigContent.includes('play_set_goal'));
     assert.ok(emptyTick.trigContent.includes('stay_silent'));
     assert.ok(emptyTick.trigContent.includes('player > self'));
-    assert.ok(emptyTick.trigContent.includes('由你结合当前世界状态自行决定是否行动'), emptyTick.trigContent);
     eq('巡检不回归旧版被动文案', emptyTick.trigContent.includes('若维持现状且无需与用户交谈'), false);
     eq('巡检不包含玩法策划说教', emptyTick.trigContent.includes('不必为了凑清单强行立新目标'), false);
 
@@ -531,7 +553,7 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     assert.ok(emptyTick.guidanceText.includes('[自主游玩节律指引]'));
     assert.ok(emptyTick.guidanceText.includes('player > self'));
     assert.ok(
-      emptyTick.guidanceText.includes('由你结合当前世界状态自行决定是否行动') &&
+      emptyTick.guidanceText.includes('顺着当前世界状态和自己的想法自行决定是否行动') &&
         emptyTick.guidanceText.includes('stay_silent'),
       emptyTick.guidanceText,
     );
@@ -549,7 +571,7 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     };
     const doneTick = await fireAndRelease('已完成目标分支', 'turn-choice-done');
     assert.ok(
-      doneTick.trigContent.includes('步骤已全部完成') &&
+      doneTick.trigContent.includes('步骤全部完成了') &&
         doneTick.trigContent.includes('play_set_goal'),
       doneTick.trigContent,
     );
@@ -574,8 +596,8 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     };
     const activeTick = await fireAndRelease('有步骤目标推进分支', 'turn-choice-active');
     assert.ok(
-      activeTick.trigContent.includes('当前目标：「准备夜间驻地」') &&
-        activeTick.trigContent.includes('玩家指令优先'),
+      activeTick.trigContent.includes('「准备夜间驻地」') &&
+        activeTick.trigContent.includes('用户交代的事优先'),
       activeTick.trigContent,
     );
     assert.ok(
@@ -619,7 +641,7 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     eq('第 1 次自主发言进入 cooldown', scheduler.helpGateOf('ent-choice').reason, 'cooldown');
     const cooldownTick = await fireAndRelease('cooldown 分支', 'turn-choice-cooldown');
     assert.ok(
-      cooldownTick.trigContent.includes('主动发言冷却中') &&
+      cooldownTick.trigContent.includes('先安静会儿') &&
         cooldownTick.trigContent.includes('stay_silent'),
       cooldownTick.trigContent,
     );
@@ -638,8 +660,8 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     eq('连续 2 次无回应进入 backoff', scheduler.helpGateOf('ent-choice').reason, 'backoff');
     const backoffTick = await fireAndRelease('backoff 有步骤分支', 'turn-choice-backoff-steps');
     assert.ok(
-      backoffTick.trigContent.includes('主动求助静默退避中') &&
-        backoffTick.trigContent.includes('进度同步使用 play_update_goal') &&
+      backoffTick.trigContent.includes('先别在公屏刷话') &&
+        backoffTick.trigContent.includes('play_update_goal') &&
         backoffTick.trigContent.includes('stay_silent'),
       backoffTick.trigContent,
     );
@@ -661,16 +683,16 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     };
     const backoffNoStepTick = await fireAndRelease('backoff 无步骤分支', 'turn-choice-backoff-nostep');
     assert.ok(
-      backoffNoStepTick.trigContent.includes('主动求助静默退避中') &&
+      backoffNoStepTick.trigContent.includes('先别在公屏刷话') &&
         backoffNoStepTick.trigContent.includes('无拆分步骤') &&
-        backoffNoStepTick.trigContent.includes('勿空转调用 play_update_goal'),
+        backoffNoStepTick.trigContent.includes('不用空转调 play_update_goal'),
       backoffNoStepTick.trigContent,
     );
 
     goalState = null;
     const backoffEmptyTick = await fireAndRelease('backoff 无目标分支', 'turn-choice-backoff-empty');
     assert.ok(
-      backoffEmptyTick.trigContent.includes('主动求助静默退避中') &&
+      backoffEmptyTick.trigContent.includes('先别在公屏刷话') &&
         backoffEmptyTick.trigContent.includes('play_set_goal') &&
         backoffEmptyTick.trigContent.includes('stay_silent'),
       backoffEmptyTick.trigContent,
@@ -768,8 +790,8 @@ await runCase('2.1 自主巡检与 play-autonomy-guidance 覆盖全分支及 @wi
     eq('真实闭环仅 1 条 system 消息', req.messages.filter((m) => m.role === 'system').length, 1);
     assert.ok(req.messages[0].content.includes('第一人称视角'));
     const fullText = req.messages.map((m) => m.content).join('\n');
-    assert.ok(fullText.includes('[自主巡检]') && fullText.includes('[自主游玩节律指引]'));
-    assert.ok(fullText.includes('由你结合当前世界状态自行决定是否行动') && fullText.includes('player > self'));
+    assert.ok(fullText.includes('脑子') && fullText.includes('[自主游玩节律指引]'));
+    assert.ok(fullText.includes('顺着当前世界状态和自己的想法自行决定是否行动') && fullText.includes('player > self'));
     await broker.performLeave(ent.id, { reason: 'test-done' });
   } finally {
     if (kernel !== null) await kernel.stop().catch(() => undefined);

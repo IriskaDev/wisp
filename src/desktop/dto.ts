@@ -51,8 +51,16 @@ export const IPC = {
    */
   entityRestore: 'wisp:entity:restore',
   entityPurge: 'wisp:entity:purge',
+  // ---- 伙伴头像（桌面端本地持久化，不改内核目录布局，传输纯 PNG Uint8Array 零 base64） ----
+  entityAvatarList: 'wisp:entity:avatar-list',
+  entityAvatarPick: 'wisp:entity:avatar-pick',
+  entityAvatarSet: 'wisp:entity:avatar-set',
   userSend: 'wisp:user:send',
   memoryReadRecent: 'wisp:memory:read-recent',
+  // ---- 实时思绪流（流式思考 / 工具调用 / 副脑活动，只读观测） ----
+  chatTracesRecent: 'wisp:chat:traces-recent',
+  chatTraceEvent: 'wisp:chat:trace-event',
+  chatTraceImage: 'wisp:chat:trace-image',
   desktopStatus: 'wisp:desktop:status',
   desktopRestart: 'wisp:desktop:restart',
   /**
@@ -62,6 +70,10 @@ export const IPC = {
    * 渲染层拿不到、也传不进任意 hex。
    */
   desktopSetTitlebarTheme: 'wisp:desktop:set-titlebar-theme',
+  /** 打开/聚焦独立思绪小窗（复用同源本地 HTML 与同套安全隔离策略）。 */
+  desktopOpenMindWindow: 'wisp:desktop:open-mind-window',
+  /** 切换独立思绪小窗的置顶状态（仅接受 boolean）。 */
+  desktopSetWindowPin: 'wisp:desktop:set-window-pin',
   kernelHalt: 'wisp:kernel:halt',
   kernelResume: 'wisp:kernel:resume',
   // ---- Phase 2-A：运行监控 ----
@@ -87,6 +99,7 @@ export const IPC = {
   playPresenceReport: 'wisp:play:presence-report',
   playPresenceClear: 'wisp:play:presence-clear',
   playStatus: 'wisp:play:status',
+  playJoin: 'wisp:play:join',
   playLeave: 'wisp:play:leave',
 
   // ---- 插件管理（Wave 4 T4.2）----
@@ -126,6 +139,19 @@ export const IPC = {
    * `喜欢咖啡` 匹配不到 `偏好 咖啡`。
    */
   memoryFilter: 'wisp:memory:filter',
+
+  // ---- 内置群聊与伙伴自主活动总开关（挂在 chat 下，严守 7 个顶层命名空间契约） ----
+  groupList: 'wisp:chat:group-list',
+  groupCreate: 'wisp:chat:group-create',
+  groupUpdate: 'wisp:chat:group-update',
+  groupDelete: 'wisp:chat:group-delete',
+  groupMessages: 'wisp:chat:group-messages',
+  groupSay: 'wisp:chat:group-say',
+  groupNudge: 'wisp:chat:group-nudge',
+  groupEvent: 'wisp:chat:group-event',
+  autonomyGet: 'wisp:chat:autonomy-get',
+  autonomySet: 'wisp:chat:autonomy-set',
+  autonomyTrigger: 'wisp:chat:autonomy-trigger',
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];
@@ -153,11 +179,19 @@ export const IPC_CHANNELS: readonly IpcChannel[] = Object.freeze([
   IPC.entityMarkDeleting,
   IPC.entityRestore,
   IPC.entityPurge,
+  IPC.entityAvatarList,
+  IPC.entityAvatarPick,
+  IPC.entityAvatarSet,
   IPC.userSend,
   IPC.memoryReadRecent,
+  IPC.chatTracesRecent,
+  IPC.chatTraceEvent,
+  IPC.chatTraceImage,
   IPC.desktopStatus,
   IPC.desktopRestart,
   IPC.desktopSetTitlebarTheme,
+  IPC.desktopOpenMindWindow,
+  IPC.desktopSetWindowPin,
   IPC.kernelHalt,
   IPC.kernelResume,
   IPC.kernelMetrics,
@@ -168,6 +202,7 @@ export const IPC_CHANNELS: readonly IpcChannel[] = Object.freeze([
   IPC.playPresenceReport,
   IPC.playPresenceClear,
   IPC.playStatus,
+  IPC.playJoin,
   IPC.playLeave,
   IPC.pluginsList,
   IPC.pluginsEnable,
@@ -185,6 +220,17 @@ export const IPC_CHANNELS: readonly IpcChannel[] = Object.freeze([
   IPC.memoryFilter,
   IPC.kernelDiagnosticsGet,
   IPC.kernelDiagnosticsSet,
+  IPC.groupList,
+  IPC.groupCreate,
+  IPC.groupUpdate,
+  IPC.groupDelete,
+  IPC.groupMessages,
+  IPC.groupSay,
+  IPC.groupNudge,
+  IPC.groupEvent,
+  IPC.autonomyGet,
+  IPC.autonomySet,
+  IPC.autonomyTrigger,
 ]);
 
 // ---------------------------------------------------------------------------
@@ -625,6 +671,10 @@ export interface EntityCreateInput {
       readonly contextWindowTokens?: number | null;
       readonly timeoutMs?: number;
       readonly reasoningEffort?: ReasoningEffort | null;
+      readonly reasoningEffortWorld?: ReasoningEffort | null;
+      readonly reasoningEffortQuick?: ReasoningEffort | null;
+      readonly reasoningEffortReflection?: ReasoningEffort | null;
+      readonly reasoningEffortDistill?: ReasoningEffort | null;
     };
   };
 }
@@ -664,6 +714,10 @@ export interface EntityUpdateInput {
       readonly contextWindowTokens?: number | null;
       readonly timeoutMs?: number;
       readonly reasoningEffort?: ReasoningEffort | null;
+      readonly reasoningEffortWorld?: ReasoningEffort | null;
+      readonly reasoningEffortQuick?: ReasoningEffort | null;
+      readonly reasoningEffortReflection?: ReasoningEffort | null;
+      readonly reasoningEffortDistill?: ReasoningEffort | null;
     };
   };
   readonly persona?: {
@@ -824,6 +878,12 @@ export interface WispBridge {
      * 同样只对回收站中的伙伴成立 —— 正常伙伴必须先经过「移入回收站」。
      */
     purge(entityId: string): Promise<UiResult<EntityPurgeView>>;
+    /** 列出所有已保存的伙伴自定义头像（PNG 二进制，零 base64 / 零本地路径）。 */
+    listAvatars(): Promise<UiResult<EntityAvatarListView>>;
+    /** 唤起原生图片选择器并裁剪为正方形 PNG；传 entityId 时直接落盘保存。 */
+    pickAvatar(entityId?: string): Promise<UiResult<EntityAvatarPickView>>;
+    /** 为指定伙伴写入或清除（传 null）自定义头像。 */
+    setAvatar(entityId: string, bytes: Uint8Array | null): Promise<UiResult<EntityAvatarSetView>>;
   };
   /**
    * 对话。内核侧的 `user.send` → 组装 prompt → 调模型 → 写回 memory 早已完整，
@@ -848,6 +908,45 @@ export interface WispBridge {
     ): Promise<UiResult<{ readonly retracted: boolean; readonly reason: string | null }>>;
     /** 按关键词过滤（走内核 FTS5/分词，不是本地 includes）。 */
     memoryFilter(entityId: string, query: string): Promise<UiResult<MemoryFilterResultView>>;
+    /** 拉取该伙伴近期思绪回合快照（含持久化历史与正在运行中的回合）。 */
+    recentTraces(entityId: string, limit?: number): Promise<UiResult<ChatTracesRecentView>>;
+    /** 按需读取单张思绪附图（建筑设计多视角/剖面图、视觉抓拍图，绝不暴露路径）。 */
+    traceImage(entityId: string, imageId: string): Promise<UiResult<ChatTraceImageView>>;
+    /** 订阅实时思绪流增量与生命周期事件（只读，按实体隔离）。 */
+    onTrace(callback: (event: LiveTraceEventView) => void): () => void;
+    /** 群聊：列表 / 创建 / 更新 / 删除 / 读消息 / 发言 / 抛话头 / 订阅实时事件。 */
+    groupList(): Promise<UiResult<GroupListView>>;
+    groupCreate(input: {
+      readonly name: string;
+      readonly memberIds: readonly string[];
+      readonly maxConsecutiveTurns?: number;
+      readonly muteWhenPlaying?: boolean;
+    }): Promise<UiResult<{ readonly room: GroupRoomView }>>;
+    groupUpdate(input: {
+      readonly groupId: string;
+      readonly name?: string;
+      readonly memberIds?: readonly string[];
+      readonly maxConsecutiveTurns?: number;
+      readonly muteWhenPlaying?: boolean;
+    }): Promise<UiResult<{ readonly room: GroupRoomView }>>;
+    groupDelete(groupId: string): Promise<UiResult<{ readonly groupId: string; readonly deleted: boolean }>>;
+    groupMessages(groupId: string, limit?: number): Promise<UiResult<GroupMessagesView>>;
+    groupSay(groupId: string, text: string): Promise<UiResult<{ readonly groupId: string; readonly message: GroupMessageView }>>;
+    groupNudge(groupId: string, hint?: string): Promise<UiResult<{ readonly groupId: string; readonly started: boolean }>>;
+    onGroupEvent(callback: (event: GroupEventView) => void): () => void;
+    /** 伙伴档案自主活动总开关。 */
+    autonomyGet(entityId: string): Promise<UiResult<CompanionAutonomyView>>;
+    autonomySet(input: {
+      readonly entityId: string;
+      readonly enabled?: boolean;
+      readonly intervalMinutes?: number;
+      readonly allowGroupChat?: boolean;
+      readonly allowDirectMessage?: boolean;
+      readonly allowJoinGame?: boolean;
+      readonly quietHoursStart?: number | null;
+      readonly quietHoursEnd?: number | null;
+    }): Promise<UiResult<CompanionAutonomyView>>;
+    autonomyTrigger(entityId: string): Promise<UiResult<{ readonly entityId: string; readonly triggered: boolean; readonly status?: string; readonly reason?: string }>>;
   };
   readonly desktop: {
     status(): Promise<UiResult<DesktopSnapshot>>;
@@ -865,6 +964,10 @@ export interface WispBridge {
     setTitlebarTheme(
       theme: DesktopThemeMode,
     ): Promise<UiResult<{ readonly theme: DesktopThemeMode }>>;
+    /** 打开或聚焦独立思绪监视小窗（可选指定初始关注的伙伴）。 */
+    openMindWindow(entityId?: string): Promise<UiResult<MindWindowOpenView>>;
+    /** 切换独立思绪小窗置顶状态。 */
+    setWindowPin(pinned: boolean): Promise<UiResult<MindWindowPinView>>;
   };
   readonly kernel: {
     halt(reason?: string | null): Promise<UiResult<HaltView>>;
@@ -903,6 +1006,11 @@ export interface WispBridge {
     clearPresence(): Promise<UiResult<UserPresenceView>>;
     /** 某实体在各游戏里的玩法状态。 */
     status(entityId: string): Promise<UiResult<EntityPlayStatusList>>;
+    /** 让实体进入当前已知的世界（内核内自动解析位置，不暴露地址与身份）。 */
+    join(
+      entityId: string,
+      pluginId?: string,
+    ): Promise<UiResult<{ readonly ok: true; readonly pluginId: string | null; readonly worldLabel: string | null }>>;
     /** 让实体退出当前世界。 */
     leave(entityId: string, reason?: string): Promise<UiResult<EntityPlayStatusList>>;
     /** Phase 2-A：我在各游戏里的名字（让路由层区分我是谁）。 */
@@ -1163,6 +1271,24 @@ export interface EntityPurgeView {
   readonly entityId: string;
   readonly purged: true;
   readonly dataDeleted: true;
+}
+
+/** 伙伴自定义头像列表投影（值均为 256×256 以内 PNG 字节）。 */
+export interface EntityAvatarListView {
+  readonly avatars: Readonly<Record<string, Uint8Array>>;
+}
+
+/** 原生文件选择器挑选头像的结果（绝不含本地文件路径）。 */
+export interface EntityAvatarPickView {
+  readonly cancelled: boolean;
+  readonly bytes: Uint8Array | null;
+}
+
+/** 写入或清除伙伴自定义头像的结果。 */
+export interface EntityAvatarSetView {
+  readonly entityId: string;
+  readonly hasAvatar: boolean;
+  readonly bytes: Uint8Array | null;
 }
 
 /** 配额窗口的一个维度。 */
@@ -1452,4 +1578,244 @@ export interface PlayEntityConfigSetResult {
   readonly revision: number;
   /** `true` 表示该实体当前正在这个插件的世界里，界面应提示「下次进入世界生效」。 */
   readonly inWorld: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 实时思绪流（主聊天流式思考 / 思绪页签 / 独立置顶小窗）
+// ---------------------------------------------------------------------------
+
+export type TraceTrackView = 'chat' | 'world' | 'subbrain';
+export type LiveTracePhaseView = 'step' | 'wrap-up' | 'distill';
+export type LiveTraceDeltaKindView = 'reasoning' | 'text' | 'reply';
+
+export interface LiveTraceImageRefView {
+  readonly imageId: string;
+  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  readonly altText?: string;
+}
+
+export interface ChatTraceImageView {
+  readonly entityId: string;
+  readonly imageId: string;
+  readonly found: boolean;
+  readonly mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | null;
+  readonly bytes: Uint8Array | null;
+}
+
+export interface LiveTraceToolCallView {
+  readonly callId: string;
+  readonly name: string;
+  readonly status: 'running' | 'ok' | 'error';
+  readonly argsSummary: string;
+  readonly resultSummary?: string;
+  readonly errorMessage?: string;
+  readonly images?: readonly LiveTraceImageRefView[];
+  readonly startedAtMs: number;
+  readonly finishedAtMs?: number;
+  readonly durationMs?: number;
+}
+
+export interface LiveTraceSpeechView {
+  readonly channel: string;
+  readonly text: string;
+  readonly recordedAtMs: number;
+}
+
+export interface LiveTraceStepView {
+  readonly stepIndex: number;
+  readonly phase: LiveTracePhaseView;
+  readonly modelId: string;
+  readonly reasoningEffort?: ReasoningEffort | null;
+  readonly status: 'running' | 'completed' | 'failed';
+  readonly reasoning: string;
+  readonly reasoningTruncated?: boolean;
+  readonly text: string;
+  readonly textTruncated?: boolean;
+  readonly replyText: string;
+  readonly toolCalls: readonly LiveTraceToolCallView[];
+  readonly startedAtMs: number;
+  readonly finishedAtMs?: number;
+}
+
+export interface LiveTraceTurnView {
+  readonly turnId: string;
+  readonly entityId: string;
+  readonly loopId: string;
+  readonly loopKind: string;
+  readonly loopLabel: string;
+  readonly track: TraceTrackView;
+  readonly sourceKind: string;
+  readonly triggerSummary: string;
+  readonly modelId: string;
+  readonly status: 'running' | 'completed' | 'failed' | 'aborted';
+  readonly startedAtMs: number;
+  readonly finishedAtMs?: number;
+  readonly steps: readonly LiveTraceStepView[];
+  readonly replyText: string;
+  readonly speeches: readonly LiveTraceSpeechView[];
+  readonly finalText?: string;
+  readonly errorMessage?: string;
+}
+
+export type LiveTraceEventView =
+  | { readonly type: 'turn-start'; readonly turn: LiveTraceTurnView }
+  | {
+      readonly type: 'step-start';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly step: LiveTraceStepView;
+    }
+  | {
+      readonly type: 'delta';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly stepIndex: number;
+      readonly kind: LiveTraceDeltaKindView;
+      readonly text: string;
+    }
+  | {
+      readonly type: 'step-reset';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly stepIndex: number;
+    }
+  | {
+      readonly type: 'tool-start';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly stepIndex: number;
+      readonly toolCall: LiveTraceToolCallView;
+    }
+  | {
+      readonly type: 'tool-end';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly stepIndex: number;
+      readonly toolCall: LiveTraceToolCallView;
+    }
+  | {
+      readonly type: 'speech';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly speech: LiveTraceSpeechView;
+    }
+  | {
+      readonly type: 'step-end';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly stepIndex: number;
+      readonly status: 'completed' | 'failed';
+      readonly finishedAtMs: number;
+      readonly reasoning?: string;
+      readonly reasoningTruncated?: boolean;
+      readonly text?: string;
+      readonly textTruncated?: boolean;
+    }
+  | {
+      readonly type: 'turn-end';
+      readonly entityId: string;
+      readonly turnId: string;
+      readonly status: 'completed' | 'failed' | 'aborted';
+      readonly finishedAtMs: number;
+      readonly finalText?: string;
+      readonly errorMessage?: string;
+    }
+  | {
+      readonly type: 'focus-entity';
+      readonly entityId: string;
+    };
+
+export interface ChatTracesRecentView {
+  readonly entityId: string;
+  readonly turns: readonly LiveTraceTurnView[];
+}
+
+export interface MindWindowOpenView {
+  readonly opened: true;
+  readonly entityId: string | null;
+  readonly pinned: boolean;
+}
+
+export interface MindWindowPinView {
+  readonly pinned: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 群聊 & 伙伴自主活动总开关视图 DTO
+// ---------------------------------------------------------------------------
+
+export interface GroupMessageView {
+  readonly id: string;
+  readonly groupId: string;
+  readonly senderKind: 'user' | 'entity' | 'system';
+  readonly senderId: string | null;
+  readonly senderName: string;
+  readonly content: string;
+  readonly mentions: readonly string[];
+  readonly createdAtMs: number;
+}
+
+export interface GroupRoomView {
+  readonly id: string;
+  readonly name: string;
+  readonly memberIds: readonly string[];
+  readonly maxConsecutiveTurns: number;
+  readonly muteWhenPlaying: boolean;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly lastMessage: GroupMessageView | null;
+}
+
+export interface GroupListView {
+  readonly rooms: readonly GroupRoomView[];
+}
+
+export interface GroupMessagesView {
+  readonly groupId: string;
+  readonly messages: readonly GroupMessageView[];
+}
+
+export type GroupEventView =
+  | {
+      readonly kind: 'message';
+      readonly groupId: string;
+      readonly message: GroupMessageView;
+    }
+  | {
+      readonly kind: 'typing';
+      readonly groupId: string;
+      readonly entityId: string;
+      readonly active: boolean;
+    }
+  | {
+      readonly kind: 'room-updated';
+      readonly groupId: string;
+      readonly room: GroupRoomView;
+    }
+  | {
+      readonly kind: 'room-deleted';
+      readonly groupId: string;
+    }
+  | {
+      readonly kind: 'dm-proactive';
+      readonly entityId: string;
+      readonly text: string;
+      readonly createdAtMs: number;
+    };
+
+export interface CompanionAutonomyConfigView {
+  readonly schemaVersion: 1;
+  readonly enabled: boolean;
+  readonly intervalMinutes: number;
+  readonly allowGroupChat: boolean;
+  readonly allowDirectMessage: boolean;
+  readonly allowJoinGame: boolean;
+  readonly quietHoursStart: number | null;
+  readonly quietHoursEnd: number | null;
+  readonly updatedAtMs: number;
+}
+
+export interface CompanionAutonomyView {
+  readonly entityId: string;
+  readonly config: CompanionAutonomyConfigView;
 }

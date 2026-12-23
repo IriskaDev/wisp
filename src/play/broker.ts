@@ -473,7 +473,9 @@ export class PlayBroker {
        * 不给时用存档里已有的身份；两边都没有就报 `identity-missing`。
        */
       readonly identity?: Readonly<Record<string, unknown>>;
+      readonly label?: string;
       readonly replaceCurrent?: boolean;
+      readonly manualUserJoin?: boolean;
     },
   ): Promise<
     | { readonly ok: true; readonly bodyId: string; readonly worldKey: string }
@@ -522,7 +524,7 @@ export class PlayBroker {
           ...s,
           worlds: pushWorld(s.worlds, {
             worldKey,
-            label: labelOfAddress(input.address),
+            label: input.label && input.label.trim() !== '' ? input.label.trim() : labelOfAddress(input.address),
             address: input.address as never,
             addressDigest: worldKey,
             origin: 'user-declared',
@@ -558,7 +560,127 @@ export class PlayBroker {
       saveKey: actual.save.saveKey,
       worldKey,
       replaceCurrent: input.replaceCurrent === true,
+      ...(input.manualUserJoin === true ? { manualUserJoin: true } : {}),
     });
+  }
+
+  /**
+   * 人工一键进入世界：在内核内自动解析目标世界（不向界面泄露原始地址与身份）。
+   *
+   * 解析优先级：
+   *   1. 当前有效的用户上报位置（`presence.current`）
+   *   2. 实体存档中最近成功加入/尝试过的已知世界（所属插件仍活跃）
+   *   3. 过期但保留在盘上的最后一次用户上报位置（`presence.stored`）
+   */
+  async joinDefaultWorld(
+    entityId: string,
+    input?: {
+      readonly pluginId?: string;
+      readonly identity?: Readonly<Record<string, unknown>>;
+      readonly replaceCurrent?: boolean;
+    },
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly bodyId: string;
+        readonly worldKey: string;
+        readonly pluginId: string;
+        readonly worldLabel: string;
+      }
+    | { readonly ok: false; readonly reason: string; readonly detail: string | null }
+  > {
+    if (this.#deps.entityExists !== undefined && !this.#deps.entityExists(entityId)) {
+      return { ok: false, reason: 'no-such-entity', detail: null };
+    }
+    if (this.#deps.entityDeleting !== undefined && this.#deps.entityDeleting(entityId)) {
+      return { ok: false, reason: 'entity-deleting', detail: null };
+    }
+
+    const activeJoinables = this.#deps.facade.listJoinable().filter((j) => j.active);
+    const activeById = new Map(activeJoinables.map((j) => [j.pluginId, j]));
+    const filterPluginId = input?.pluginId;
+    const matchesPlugin = (pid: string): boolean =>
+      activeById.has(pid) && (filterPluginId === undefined || pid === filterPluginId);
+
+    const presenceSnap = await this.#deps.presence.snapshot();
+    const isAddrObj = (v: unknown): v is Record<string, unknown> =>
+      v !== null && typeof v === 'object' && !Array.isArray(v);
+
+    let chosen: {
+      readonly pluginId: string;
+      readonly address: Record<string, unknown>;
+      readonly label: string;
+    } | null = null;
+
+    if (
+      presenceSnap.current !== null &&
+      matchesPlugin(presenceSnap.current.pluginId) &&
+      isAddrObj(presenceSnap.current.address)
+    ) {
+      chosen = {
+        pluginId: presenceSnap.current.pluginId,
+        address: presenceSnap.current.address,
+        label: presenceSnap.current.label,
+      };
+    }
+
+    if (chosen === null) {
+      const entries = await this.#loadEntries(entityId, activeById);
+      let bestAt = '';
+      for (const entry of entries) {
+        if (!matchesPlugin(entry.save.pluginId)) continue;
+        for (const w of entry.save.worlds) {
+          if (!isAddrObj(w.address)) continue;
+          const stamp = w.lastJoinedAt ?? w.lastJoinAttemptAt ?? w.firstSeenAt;
+          if (chosen === null || stamp > bestAt) {
+            bestAt = stamp;
+            chosen = {
+              pluginId: entry.save.pluginId,
+              address: w.address,
+              label: w.label,
+            };
+          }
+        }
+      }
+    }
+
+    if (
+      chosen === null &&
+      presenceSnap.stored !== null &&
+      matchesPlugin(presenceSnap.stored.pluginId) &&
+      isAddrObj(presenceSnap.stored.address)
+    ) {
+      chosen = {
+        pluginId: presenceSnap.stored.pluginId,
+        address: presenceSnap.stored.address,
+        label: presenceSnap.stored.label,
+      };
+    }
+
+    if (chosen === null) {
+      return {
+        ok: false,
+        reason: 'no-known-world',
+        detail: '还没有可进入的世界，请先在「世界」页面填写服务器地址并点击「告诉实体我在这里」',
+      };
+    }
+
+    const r = await this.joinByAddress(entityId, {
+      pluginId: chosen.pluginId,
+      address: chosen.address,
+      label: chosen.label,
+      ...(input?.identity === undefined ? {} : { identity: input.identity }),
+      replaceCurrent: input?.replaceCurrent === true,
+      manualUserJoin: true,
+    });
+    if (!r.ok) return r;
+    return {
+      ok: true,
+      bodyId: r.bodyId,
+      worldKey: r.worldKey,
+      pluginId: chosen.pluginId,
+      worldLabel: chosen.label,
+    };
   }
 
   async performLeave(entityId: string, spec: { saveKey?: string; reason: string | null }): Promise<PlayLeaveResult> {
@@ -746,6 +868,52 @@ export class PlayBroker {
       else skipped += 1;
     }
     return { restored, skipped };
+  }
+
+  /**
+   * 内核启动时清理上次异常退出遗留的陈旧「在世界里」状态（重置为 `idle`，不自动进服）。
+   *
+   * 避免桌面端重启后伙伴未经用户指示就自动钻进游戏，或界面假报「正在世界里」而实际并未连服。
+   */
+  async reconcileStaleOnStartup(entityId: string): Promise<{ readonly reset: number }> {
+    return this.#entityLocks.run(entityId, async () => {
+      const activeById = new Map(this.#deps.facade.listJoinable().map((j) => [j.pluginId, j]));
+      const entries = await this.#loadEntries(entityId, activeById);
+      let reset = 0;
+      const nowIso = new Date(this.#deps.now()).toISOString();
+      for (const entry of entries) {
+        const cur = entry.save.current;
+        if (cur.state === 'idle') continue;
+        if (this.#deps.facade.isBindingLive(entityId, entry.save.pluginId)) continue;
+        const activeNow = this.#activeWorlds.get(entityId);
+        if (activeNow !== undefined && activeNow.saveKey === entry.save.saveKey) {
+          this.#activeWorlds.delete(entityId);
+        }
+        const staleWorldKey = cur.worldKey;
+        await this.#deps.saves.update(
+          entityId,
+          entry.save.pluginId,
+          entry.save.gameId,
+          entry.save.saveKey,
+          (s) => ({
+            ...s,
+            current: IDLE_CURRENT,
+            history: [
+              {
+                at: nowIso,
+                kind: 'leave' as const,
+                worldKey: staleWorldKey,
+                result: null,
+                note: '内核重启重置为未入场',
+              },
+              ...s.history,
+            ].slice(0, MAX_HISTORY_PER_SAVE),
+          }),
+        );
+        reset += 1;
+      }
+      return { reset };
+    });
   }
 
   /**
@@ -1505,9 +1673,16 @@ export class PlayBroker {
       entityId,
       spec.chosenUsername !== undefined,
     );
-    // restore 路径绕过冷却（见 `JoinSpec.bypassCooldown` 的说明）
-    if (block !== null && block !== 'cooldown') return { ok: false, reason: block };
-    if (block === 'cooldown' && spec.bypassCooldown !== true) return { ok: false, reason: block };
+    // restore 路径绕过冷却；人工界面一键进入绕过冷却、连续失败上限与「禁自主入场」策略（但仍严守 already-in-world）
+    if (block !== null) {
+      const manualBypass =
+        spec.manualUserJoin === true &&
+        (block === 'cooldown' || block === 'fail-streak' || block === 'policy-forbids');
+      const restoreBypass = block === 'cooldown' && spec.bypassCooldown === true;
+      if (!manualBypass && !restoreBypass) {
+        return { ok: false, reason: block };
+      }
+    }
 
     return { ok: true, entry, world };
   }
@@ -1667,6 +1842,8 @@ export interface JoinSpec {
    * 它只是把上次的状态接回来。
    */
   readonly bypassCooldown?: boolean;
+  /** 人工经界面/控制面主动下达进入世界（绕过冷却、连续失败计数与自主入场策略，但仍不绕过 already-in-world）。 */
+  readonly manualUserJoin?: boolean;
   /**
    * 实体这次**自选**的游戏内用户名。
    *

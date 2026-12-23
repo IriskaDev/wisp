@@ -25,30 +25,35 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
-import type {
-  EntityScope,
-  ExternalSpeechRecord,
-  GatewayResult,
-  Json,
-  LlmCallPurpose,
-  LlmMessage,
-  MemoryAppendInput,
-  MemoryHandleView,
-  PreTurnState,
-  PromptAssemblyState,
-  PromptDynamicEntry,
-  ReasoningEffort,
-  StepPostLlmState,
-  StepPreLlmState,
-  ToolCall,
-  ToolExecContext,
-  ToolSchema,
-  TriggerEnvelope,
-  TriggerInput,
-  TurnCommitState,
-  TurnCommittedRecord,
-  TurnOutcome,
-  WorkStamp,
+import {
+  llmContentToPlainText,
+  type EntityScope,
+  type ExternalSpeechRecord,
+  type GatewayResult,
+  type Json,
+  type LlmCallPurpose,
+  type LlmContentPart,
+  type LlmImagePart,
+  type LlmMessage,
+  type LlmStreamDelta,
+  type MemoryAppendInput,
+  type MemoryHandleView,
+  type PreTurnState,
+  type PromptAssemblyState,
+  type PromptDynamicEntry,
+  type ReasoningEffort,
+  type StepPostLlmState,
+  type StepPreLlmState,
+  type ToolCall,
+  type ToolExecContext,
+  type ToolExecutionResult,
+  type ToolSchema,
+  type TriggerEnvelope,
+  type TriggerInput,
+  type TurnCommitState,
+  type TurnCommittedRecord,
+  type TurnOutcome,
+  type WorkStamp,
 } from '@wisp/plugin-api';
 
 import {
@@ -88,11 +93,37 @@ import {
   type ReasoningTraceStep,
 } from '../telemetry/index.js';
 import {
+  extractPartialJsonStringField,
+  summarizeToolPayload,
+  type LiveTraceHub,
+} from '../telemetry/live-trace.js';
+import {
   assembleLoopPrompt,
+  estimateMessagesTokens,
   estimateTokens,
+  formatPromptLocalTime,
   PROMPT_METER,
   renderDynamicContexts,
 } from './prompt-assembler.js';
+import {
+  buildFallbackCheckpointSummary,
+  buildPlaySessionToolsFingerprint,
+  buildPlayTurnDeltaMessage,
+  diffDynamicProviderText,
+  evaluatePlayWindowPressure,
+  formatCheckpointUserMessage,
+  isPlaySessionWindowCompatible,
+  PLAY_COMPACTION_INSTRUCTION,
+  prunePlayWindowToolResults,
+  resolvePlaySessionWindowConfig,
+  sanitizeTurnMessagesForWindow,
+  type PendingPlayCheckpoint,
+  type PlaySessionWindowConfig,
+  type PlaySessionWindowKey,
+  type PlaySessionWindowState,
+  type ResolvedPlaySessionWindowConfig,
+} from './play-session-window.js';
+export type { PlaySessionWindowConfig } from './play-session-window.js';
 import type { PromptRegistryService } from './prompt-registry.js';
 import type { ToolRegistryService } from './tool-registry.js';
 import { normalizeTriggerInput } from './trigger.js';
@@ -165,6 +196,10 @@ export interface EntityLoopRunnerDeps {
    * 未提供 = 永不采集（默认关闭），此时既不构建也不传 `reasoningSteps`。
    */
   readonly shouldCaptureReasoning?: () => boolean;
+  /** 可选实时思绪流内存枢纽（面向桌面端主聊天流式思考 / 思绪页签 / 独立小窗）。 */
+  readonly liveTrace?: LiveTraceHub;
+  /** Optional bounded Append-Only play session window & 2-tier compaction config. */
+  readonly playSessionWindow?: PlaySessionWindowConfig | boolean;
   /** Optional error observer for contained errors (`turn/post-commit`, dynamic context providers). */
   readonly onError?: (err: unknown, context: string) => void;
 }
@@ -228,6 +263,23 @@ function gatePhaseToCode(phase: GatePhase): string {
   }
 }
 
+function canonicalizeJsonForToolKey(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonForToolKey);
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(rec).sort()) {
+      out[key] = canonicalizeJsonForToolKey(rec[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function buildCanonicalToolCallKey(name: string, args: unknown): string {
+  return `${name}\0${JSON.stringify(canonicalizeJsonForToolKey(args))}`;
+}
+
 function normalizeStampCheck(result: StampCheckResult): { readonly ok: boolean; readonly reason?: string } {
   if (typeof result === 'boolean') {
     return result ? { ok: true } : { ok: false, reason: '工作戳已过期' };
@@ -235,10 +287,81 @@ function normalizeStampCheck(result: StampCheckResult): { readonly ok: boolean; 
   return result;
 }
 
+const EPHEMERAL_VISION_HEADER = '[工具视觉画面（仅本轮临时可见）]';
+const EPHEMERAL_VISION_RELEASED_TEXT = '[旧视觉帧已释放]';
+const APPROX_TOKENS_PER_IMAGE = 1000;
+const MAX_EPHEMERAL_IMAGES_PER_STEP = 4;
+
+function estimateMessageContentUnits(content: string | readonly LlmContentPart[]): number {
+  if (typeof content === 'string') return estimateTokens(content);
+  let total = 0;
+  for (const part of content) {
+    if (part.type === 'text') {
+      total += estimateTokens(part.text);
+    } else {
+      total += APPROX_TOKENS_PER_IMAGE;
+    }
+  }
+  return total;
+}
+
+function isEphemeralVisionUserMessage(msg: LlmMessage): boolean {
+  if (msg.role !== 'user' || typeof msg.content === 'string') return false;
+  const first = msg.content[0];
+  return (
+    first !== undefined &&
+    first.type === 'text' &&
+    first.text.startsWith(EPHEMERAL_VISION_HEADER) &&
+    msg.content.some((part) => part.type === 'image')
+  );
+}
+
+/**
+ * Release any prior ephemeral tool-image frames in `stepMessages` (replacing them with
+ * a short placeholder so images only stay active for their immediately following step),
+ * then append the new tool results and at most one transient user message holding any
+ * freshly attached images.
+ */
+function appendToolResultsWithEphemeralImages(
+  stepMessages: LlmMessage[],
+  toolResults: readonly ToolExecutionResult[],
+): void {
+  for (let i = 0; i < stepMessages.length; i += 1) {
+    const existing = stepMessages[i];
+    if (existing !== undefined && isEphemeralVisionUserMessage(existing)) {
+      stepMessages[i] = { role: 'user', content: EPHEMERAL_VISION_RELEASED_TEXT };
+    }
+  }
+
+  const collectedImages: LlmImagePart[] = [];
+  for (const res of toolResults) {
+    stepMessages.push({
+      role: 'tool',
+      toolCallId: res.callId,
+      name: res.name,
+      content: res.content,
+      ...(res.isError ? { isError: true } : {}),
+    });
+    if (res.images !== undefined && res.images.length > 0) {
+      for (const img of res.images) {
+        if (collectedImages.length >= MAX_EPHEMERAL_IMAGES_PER_STEP) break;
+        collectedImages.push(img);
+      }
+    }
+  }
+
+  if (collectedImages.length > 0) {
+    stepMessages.push({
+      role: 'user',
+      content: [{ type: 'text', text: EPHEMERAL_VISION_HEADER }, ...collectedImages],
+    });
+  }
+}
+
 function computeMessagesUnits(messages: readonly LlmMessage[]): number {
   let total = 0;
   for (const msg of messages) {
-    total += estimateTokens(msg.content);
+    total += estimateMessageContentUnits(msg.content);
     if (msg.role === 'assistant') {
       if (msg.toolCalls !== undefined && msg.toolCalls.length > 0) {
         total += estimateTokens(JSON.stringify(msg.toolCalls));
@@ -298,12 +421,19 @@ function buildDynamicProviderMap(
 function renderDynamicProviderDeltaParts(
   prevMap: ReadonlyMap<string, DynamicProviderEntrySnapshot>,
   nextMap: ReadonlyMap<string, DynamicProviderEntrySnapshot>,
+  options?: { readonly lineLevelDiff?: boolean },
 ): DynamicProviderDeltaPart[] {
+  const useLineDiff = options?.lineLevelDiff === true;
   const parts: DynamicProviderDeltaPart[] = [];
   for (const [key, next] of nextMap) {
     const prev = prevMap.get(key);
-    if (prev === undefined || prev.text !== next.text) {
+    if (prev === undefined) {
       parts.push({ key, block: `### ${next.label}\n${next.text}` });
+    } else if (prev.text !== next.text) {
+      const body = useLineDiff ? diffDynamicProviderText(prev.text, next.text) : next.text;
+      if (body !== null) {
+        parts.push({ key, block: `### ${next.label}\n${body}` });
+      }
     }
   }
   for (const [key, prev] of prevMap) {
@@ -345,7 +475,7 @@ function isToolCallGroup(group: readonly LlmMessage[]): boolean {
 function isSystemReminderGroup(group: readonly LlmMessage[]): boolean {
   if (group.length !== 1) return false;
   const msg = group[0]!;
-  return msg.role === 'user' && msg.content.startsWith('[system_reminder]');
+  return msg.role === 'user' && typeof msg.content === 'string' && msg.content.startsWith('[system_reminder]');
 }
 
 /**
@@ -389,7 +519,11 @@ function fitStepMessagesToBudget(
     if (excess <= 0) return;
 
     const toolIndices = working
-      .map((msg, idx) => ({ msg, idx, tokens: estimateTokens(msg.content) }))
+      .map((msg, idx) => ({
+        msg,
+        idx,
+        tokens: msg.role === 'tool' ? estimateTokens(msg.content) : 0,
+      }))
       .filter((item) => item.msg.role === 'tool')
       .sort((a, b) => b.tokens - a.tokens);
 
@@ -397,6 +531,7 @@ function fitStepMessagesToBudget(
     for (const item of toolIndices) {
       if (excess <= 0) break;
       if (item.tokens <= floorTokens) continue;
+      if (item.msg.role !== 'tool') continue;
       const maxShave = item.tokens - floorTokens;
       const shave = Math.min(excess, maxShave);
       const targetPrefixTokens = Math.max(
@@ -408,7 +543,7 @@ function fitStepMessagesToBudget(
           ? `${truncateToApproxTokens(item.msg.content, targetPrefixTokens)}${TOOL_TRUNCATION_SUFFIX}`
           : TOOL_TRUNCATION_SUFFIX;
       const newTokens = estimateTokens(truncated);
-      if (newTokens < item.tokens && item.msg.role === 'tool') {
+      if (newTokens < item.tokens) {
         working[item.idx] = { ...item.msg, content: truncated };
         excess -= item.tokens - newTokens;
       }
@@ -436,6 +571,10 @@ function fitStepMessagesToBudget(
       const group: LlmMessage[] = [msg];
       let j = i + 1;
       while (j < working.length && working[j]!.role === 'tool') {
+        group.push(working[j]!);
+        j += 1;
+      }
+      if (j < working.length && isEphemeralVisionUserMessage(working[j]!)) {
         group.push(working[j]!);
         j += 1;
       }
@@ -587,7 +726,7 @@ function dispositionForTurnError(err: unknown): string {
 }
 
 function formatMessagesForTranscript(messages: readonly LlmMessage[]): string {
-  return messages.map((m) => `${m.role}: ${m.content}`).join('\n\n');
+  return messages.map((m) => `${m.role}: ${llmContentToPlainText(m.content)}`).join('\n\n');
 }
 
 function boundTranscriptSnippet(text: string): string {
@@ -774,7 +913,9 @@ function formatIncomingMessagesBlock(triggers: readonly TriggerEnvelope[]): stri
     const isUrgent = isUrgentStepInObservation(t);
     if (isUrgent) hasUrgentStepIn = true;
     const urgentTag = isUrgent ? '[URGENT_STEP_IN]' : '';
-    return `- [eventId=${t.eventId}][channel=${channel}][sourceKind=${t.sourceKind}][speaker=${speaker}][createdAtMs=${t.createdAtMs}]${urgentTag} ${t.content}`;
+    const localTime = formatPromptLocalTime(t.createdAtMs);
+    const timeTag = localTime !== '' ? `[time=${localTime}]` : '';
+    return `- [eventId=${t.eventId}][channel=${channel}][sourceKind=${t.sourceKind}][speaker=${speaker}]${timeTag}[createdAtMs=${t.createdAtMs}]${urgentTag} ${t.content}`;
   });
   const header = hasUrgentStepIn
     ? '[incoming_messages]\n[紧急状况 step_in] 注意：以下标有 [URGENT_STEP_IN] 的观测为紧急突发状况，请优先立即针对该状况快速做出反应与处理。'
@@ -792,7 +933,7 @@ function isMidTurnInboxEligible(
     return false;
   }
   if (trigger.sourceKind === 'ui-user') return true;
-  if (trigger.sourceKind === 'external' && trigger.meta['via'] !== 'test.world.inject') {
+  if (trigger.sourceKind === 'external' && trigger.meta['via'] !== 'test.world.inject' && trigger.meta['channel'] !== 'group') {
     return true;
   }
   return isUrgentStepInObservation(trigger);
@@ -804,7 +945,12 @@ function isTurnSourceAcceptingMidTurn(
   taskTypeOverride: TaskType | undefined,
   isNestedCrossLoopReentry = false,
 ): boolean {
-  if (spec.loopId !== 'main' || isNestedCrossLoopReentry || taskTypeOverride !== undefined) {
+  if (
+    spec.loopId !== 'main' ||
+    isNestedCrossLoopReentry ||
+    taskTypeOverride !== undefined ||
+    trigger.meta['channel'] === 'group'
+  ) {
     return false;
   }
   return (
@@ -871,10 +1017,14 @@ export class EntityLoopRunner {
   readonly #activeTurns = new Set<ActiveTurnEntry>();
   readonly #runTracks = new Map<string, RunTrackState>();
   readonly #activeLoopStack = new AsyncLocalStorage<readonly LoopStackFrame[]>();
+  readonly #playWindowConfig: ResolvedPlaySessionWindowConfig;
+  readonly #playWindows = new Map<string, PlaySessionWindowState>();
+  readonly #pendingPlayCheckpoints = new Map<string, PendingPlayCheckpoint>();
   readonly #unsubGate: () => void;
 
   constructor(deps: EntityLoopRunnerDeps) {
     this.#deps = deps;
+    this.#playWindowConfig = resolvePlaySessionWindowConfig(deps.playSessionWindow);
     this.#unsubGate = deps.gate.onPhaseChange((phase, faultReason) => {
       if (phase !== 'running') {
         const reason = new WispError(
@@ -1437,6 +1587,22 @@ export class EntityLoopRunner {
     );
   }
 
+  /** Clear in-memory bounded Append-Only play session windows (for halt, reset, or tests). */
+  resetPlaySessionWindow(entityId?: string): void {
+    if (entityId === undefined) {
+      this.#playWindows.clear();
+      this.#pendingPlayCheckpoints.clear();
+      return;
+    }
+    const prefix = `${entityId}\0`;
+    for (const k of [...this.#playWindows.keys()]) {
+      if (k.startsWith(prefix)) this.#playWindows.delete(k);
+    }
+    for (const k of [...this.#pendingPlayCheckpoints.keys()]) {
+      if (k.startsWith(prefix)) this.#pendingPlayCheckpoints.delete(k);
+    }
+  }
+
   /** Return a bound `LoopTurnExecutor` function suitable for `EntityScopeManager.setTurnExecutor`. */
   asExecutor(): LoopTurnExecutor {
     return (scope, spec, loopCtx, input) => this.executeTurn(scope, spec, loopCtx, input);
@@ -1468,6 +1634,7 @@ export class EntityLoopRunner {
       }
     }
     this.#runTracks.clear();
+    this.resetPlaySessionWindow();
   }
 
   /** Abort all active turns and clear pending wait slots belonging to a specific entity. */
@@ -1505,6 +1672,7 @@ export class EntityLoopRunner {
         this.#runTracks.delete(k);
       }
     }
+    this.resetPlaySessionWindow(entityId);
   }
 
   /** Detach gate listeners and abort any remaining in-flight turns. */
@@ -1512,6 +1680,7 @@ export class EntityLoopRunner {
     this.#unsubGate();
     this.abortAll(new WispError('KERNEL_STOPPING', 'EntityLoopRunner 已销毁'));
     this.#runTracks.clear();
+    this.resetPlaySessionWindow();
   }
 
   /**
@@ -2746,6 +2915,54 @@ export class EntityLoopRunner {
       loopState.acceptingMidTurn = acceptMidTurn;
     }
 
+    let liveTraceStarted = false;
+    let liveTraceFinalHint = '';
+    const liveTrace = this.#deps.liveTrace;
+
+    const makeStepDeltaHandler = (stepIdx: number): ((delta: LlmStreamDelta) => void) | undefined => {
+      if (liveTrace === undefined) return undefined;
+      const streamingToolNames = new Map<number, string>();
+      const streamingToolArgs = new Map<number, string>();
+      const streamingUiSayEmitted = new Map<number, number>();
+      return (delta: LlmStreamDelta): void => {
+        if (delta.kind === 'reset') {
+          streamingToolNames.clear();
+          streamingToolArgs.clear();
+          streamingUiSayEmitted.clear();
+          liveTrace.resetStep(scope.entityId, turnId, stepIdx);
+          return;
+        }
+        if (delta.kind === 'reasoning') {
+          liveTrace.pushDelta(scope.entityId, turnId, stepIdx, 'reasoning', delta.text);
+          return;
+        }
+        if (delta.kind === 'text') {
+          liveTrace.pushDelta(scope.entityId, turnId, stepIdx, 'text', delta.text);
+          return;
+        }
+        if (delta.kind === 'tool-call') {
+          if (delta.name !== undefined && delta.name !== '') {
+            streamingToolNames.set(delta.index, delta.name);
+          }
+          if (delta.argsDelta !== undefined && delta.argsDelta !== '') {
+            const prev = streamingToolArgs.get(delta.index) ?? '';
+            const next = prev + delta.argsDelta;
+            streamingToolArgs.set(delta.index, next);
+            const toolName = streamingToolNames.get(delta.index);
+            if (toolName === UI_SAY_TOOL_NAME) {
+              const extracted = extractPartialJsonStringField(next, 'text');
+              const alreadyLen = streamingUiSayEmitted.get(delta.index) ?? 0;
+              if (extracted.length > alreadyLen) {
+                const suffix = extracted.slice(alreadyLen);
+                streamingUiSayEmitted.set(delta.index, extracted.length);
+                liveTrace.pushDelta(scope.entityId, turnId, stepIdx, 'reply', suffix);
+              }
+            }
+          }
+        }
+      };
+    };
+
     const wrapDetail = (
       outcome: TurnOutcome,
       extra: {
@@ -2757,22 +2974,46 @@ export class EntityLoopRunner {
         readonly factsCommitted?: number;
         readonly error?: unknown;
       } = {},
-    ): TurnExecutionDetail => ({
-      outcome,
-      state: extra.state ?? 'finished',
-      requestId: extra.requestId ?? '',
-      resultCode:
-        extra.resultCode ??
-        (outcome.status === 'responded' || outcome.status === 'silent'
-          ? 'ok'
-          : outcome.status === 'skipped'
-            ? 'skipped'
-            : (outcome.errorCode ?? 'failed')),
-      expiresAtMs: extra.expiresAtMs ?? null,
-      actionsExecuted: extra.actionsExecuted ?? 0,
-      factsCommitted: extra.factsCommitted ?? 0,
-      ...(extra.error !== undefined ? { error: extra.error } : {}),
-    });
+    ): TurnExecutionDetail => {
+      if (liveTrace !== undefined && liveTraceStarted && extra.state !== 'queued') {
+        const finalStatus =
+          outcome.status === 'responded' || outcome.status === 'silent'
+            ? 'completed'
+            : outcome.status === 'halted'
+              ? 'aborted'
+              : 'failed';
+        const finalText =
+          outcome.text !== null && outcome.text.trim() !== ''
+            ? outcome.text
+            : spec.commitMode === 'side-effect-only' && liveTraceFinalHint.trim() !== ''
+              ? liveTraceFinalHint.trim()
+              : null;
+        liveTrace.endTurn({
+          entityId: scope.entityId,
+          turnId,
+          status: finalStatus,
+          finishedAtMs: this.#deps.clock.wallNow(),
+          finalText,
+          errorMessage: outcome.errorMessage ?? null,
+        });
+      }
+      return {
+        outcome,
+        state: extra.state ?? 'finished',
+        requestId: extra.requestId ?? '',
+        resultCode:
+          extra.resultCode ??
+          (outcome.status === 'responded' || outcome.status === 'silent'
+            ? 'ok'
+            : outcome.status === 'skipped'
+              ? 'skipped'
+              : (outcome.errorCode ?? 'failed')),
+        expiresAtMs: extra.expiresAtMs ?? null,
+        actionsExecuted: extra.actionsExecuted ?? 0,
+        factsCommitted: extra.factsCommitted ?? 0,
+        ...(extra.error !== undefined ? { error: extra.error } : {}),
+      };
+    };
 
     const entryCheck = this.#checkLiveness(scope.entityId, null);
     if (!entryCheck.ok) {
@@ -3120,6 +3361,35 @@ export class EntityLoopRunner {
       // 必然拒绝的请求。
       const providerId = spec.modelOverride?.providerId ?? scope.config.model.providerId;
       const modelId = spec.modelOverride?.modelId ?? scope.config.model.modelId;
+      if (liveTrace !== undefined) {
+        const actorPrefix =
+          trigger.sourceActorId !== null &&
+          trigger.sourceActorId.trim() !== '' &&
+          trigger.sourceKind !== 'ui-user' &&
+          !trigger.content.startsWith(trigger.sourceActorId.trim())
+            ? `${trigger.sourceActorId.trim()}: `
+            : '';
+        const rawSummary =
+          trigger.content.trim() !== ''
+            ? `${actorPrefix}${trigger.content.trim()}`
+            : trigger.sourceKind === 'observation'
+              ? '世界自主观察'
+              : trigger.sourceKind === 'schedule'
+                ? '定时巡检'
+                : trigger.sourceKind;
+        liveTrace.startTurn({
+          turnId,
+          entityId: scope.entityId,
+          loopId: spec.loopId,
+          loopKind: spec.loopKind,
+          ...(spec.displayName !== undefined ? { displayName: spec.displayName } : {}),
+          sourceKind: trigger.sourceKind,
+          triggerSummary: rawSummary,
+          modelId,
+          startedAtMs: this.#deps.clock.wallNow(),
+        });
+        liveTraceStarted = true;
+      }
       const modelParams = scope.config.model.params;
       const maxBaseSteps = trigger.maxStepsPerTurn;
       const maxGraceSteps = this.#maxMidTurnGraceSteps();
@@ -3167,6 +3437,8 @@ export class EntityLoopRunner {
       const budgetSource: 'entity' | 'policy' = hasPolicyCap ? 'policy' : 'entity';
       const allowedToolSet =
         spec.allowedTools !== undefined ? new Set(spec.allowedTools) : null;
+      const turnToolCallCounts = new Map<string, number>();
+      const readModeToolNames = new Set<string>();
 
       const activeSpeechToolName =
         typeof trigger.meta['activeSpeechToolName'] === 'string' &&
@@ -3190,6 +3462,16 @@ export class EntityLoopRunner {
       let lastDynamicMap = new Map<string, DynamicProviderEntrySnapshot>();
       const deltaSectionsByMsg = new Map<LlmMessage, DynamicProviderDeltaPart[]>();
       let lastDeferredCount = 0;
+      const queueKey = makeLoopQueueKey(scope.entityId, spec.loopId);
+      let playWindowEligible = false;
+      let activePlayWindowKey: PlaySessionWindowKey | null = null;
+      let usedPlayWindowContinuation = false;
+      let startingFreshPlayWindow = false;
+      let turnPlayDeltaMessage: LlmMessage | null = null;
+      let turnPlayNewMemorySnippets: readonly string[] = [];
+      let turnPlaySeedMemorySnippets: readonly string[] = [];
+      let lastStepFinalAssistantMsg: LlmMessage | null = null;
+      let lastStepReportedInputTokens = 0;
       const appendReasoningStep = (
         phase: ReasoningTracePhase,
         stepIndex: number,
@@ -3345,10 +3627,16 @@ export class EntityLoopRunner {
             typeof entry.text === 'string' &&
             entry.text.trim() !== ''
           ) {
+            const recordedAtMs = this.#deps.clock.wallNow();
             externalSpeeches.push({
               channel: entry.channel,
               text: entry.text,
-              recordedAtMs: this.#deps.clock.wallNow(),
+              recordedAtMs,
+            });
+            liveTrace?.recordSpeech(scope.entityId, turnId, {
+              channel: entry.channel,
+              text: entry.text,
+              recordedAtMs,
             });
           }
         },
@@ -3511,6 +3799,9 @@ export class EntityLoopRunner {
               description: t.description,
               parameters: t.parameters,
             }));
+            for (const t of filteredTools) {
+              if (t.mode === 'read') readModeToolNames.add(t.name);
+            }
 
             if (step > 0) {
               break;
@@ -3823,6 +4114,174 @@ export class EntityLoopRunner {
             candidateStepInbox = fitResult.batch;
             step0AssembledForInboxUiPeer =
               baseHasUiOrPeerOnlyFromInbox && keptInboxHasUiOrPeer;
+
+            playWindowEligible =
+              this.#playWindowConfig.enabled &&
+              spec.loopKind === 'main' &&
+              isInWorldNonUiTurn &&
+              !hasUiOrPeerInTurn &&
+              !isInWorldPeerTurn &&
+              !step0AssembledForInboxUiPeer &&
+              assemblyState.messages.length === 0;
+            if (playWindowEligible) {
+              const sessionKey =
+                typeof trigger.meta['playSessionKey'] === 'string' &&
+                trigger.meta['playSessionKey'] !== ''
+                  ? trigger.meta['playSessionKey']
+                  : 'in-world';
+              const systemContent =
+                chosenBaseMessages[0]?.role === 'system' &&
+                typeof chosenBaseMessages[0].content === 'string'
+                  ? chosenBaseMessages[0].content
+                  : '';
+              activePlayWindowKey = {
+                sessionKey,
+                providerId,
+                modelId,
+                personaFingerprint: stamp.personaFingerprint,
+                controlEpoch: stamp.controlEpoch,
+                systemContent,
+                toolsFingerprint: buildPlaySessionToolsFingerprint(chosenVisibleTools),
+              };
+              let existingWin = this.#playWindows.get(queueKey);
+              if (
+                existingWin !== undefined &&
+                !isPlaySessionWindowCompatible(existingWin, activePlayWindowKey)
+              ) {
+                const prevSessionKey = existingWin.key.sessionKey;
+                this.#playWindows.delete(queueKey);
+                if (prevSessionKey !== sessionKey) {
+                  this.#pendingPlayCheckpoints.delete(queueKey);
+                }
+                existingWin = undefined;
+              }
+
+              const windowToolsTokens = estimateToolSchemasTokens(chosenVisibleTools);
+              if (existingWin !== undefined) {
+                let pressure = evaluatePlayWindowPressure(
+                  existingWin,
+                  windowToolsTokens,
+                  chosenBudgetTokens,
+                  this.#deps.clock.wallNow(),
+                  this.#playWindowConfig,
+                );
+                if (pressure.action === 'prune') {
+                  prunePlayWindowToolResults(existingWin, this.#playWindowConfig);
+                  existingWin.lastKnownInputTokens =
+                    estimateMessagesTokens(existingWin.prefixMessages) +
+                    estimateMessagesTokens(existingWin.historyMessages) +
+                    windowToolsTokens;
+                  pressure = evaluatePlayWindowPressure(
+                    existingWin,
+                    windowToolsTokens,
+                    chosenBudgetTokens,
+                    this.#deps.clock.wallNow(),
+                    this.#playWindowConfig,
+                  );
+                }
+                if (pressure.action === 'compact') {
+                  const compacted = await this.#compactPlaySessionWindow({
+                    win: existingWin,
+                    scope,
+                    trigger,
+                    stamp,
+                    providerId,
+                    modelId,
+                    visibleTools: chosenVisibleTools,
+                    maxInputTokens,
+                    entityContextWindowTokens,
+                    lane,
+                    spec,
+                    turnSignal: turnAbort.signal,
+                  });
+                  if (!compacted.ok) {
+                    await recordCancelledReasoningIfCallerSignal();
+                    await recordAuditEventBestEffort('stale-drop');
+                    return wrapDetail(
+                      makeOutcome({
+                        turnId,
+                        eventId: trigger.eventId,
+                        loopId: spec.loopId,
+                        loopKind: spec.loopKind,
+                        status: 'halted',
+                        text: null,
+                        externalSpeeches: [...externalSpeeches],
+                        stepsUsed,
+                        errorCode: compacted.errorCode,
+                        errorMessage: compacted.errorMessage,
+                      }),
+                      {
+                        requestId: lastRequestId ?? '',
+                        actionsExecuted,
+                        factsCommitted,
+                        error: compacted.error,
+                      },
+                    );
+                  }
+                  this.#pendingPlayCheckpoints.set(queueKey, {
+                    sessionKey,
+                    summary: compacted.summary,
+                    createdAtMs: this.#deps.clock.wallNow(),
+                  });
+                  this.#playWindows.delete(queueKey);
+                  existingWin = undefined;
+                }
+              }
+
+              if (existingWin !== undefined) {
+                const currentDynMap = buildDynamicProviderMap(chosenDynamics);
+                const deltaParts = renderDynamicProviderDeltaParts(
+                  existingWin.lastDynamicMap,
+                  currentDynMap,
+                  { lineLevelDiff: true },
+                );
+                const deltaTurn = buildPlayTurnDeltaMessage({
+                  dynamicDeltaText: deltaParts.map((p) => p.block).join('\n\n'),
+                  memorySnippets: assemblyState.memorySnippets,
+                  seenMemorySnippets: existingWin.seenMemorySnippets,
+                  deferredNotes: assemblyState.deferredNotes,
+                  trigger: assemblyState.trigger,
+                });
+                const candidateBase: LlmMessage[] = [
+                  ...existingWin.prefixMessages,
+                  ...existingWin.historyMessages,
+                  deltaTurn.message,
+                ];
+                const incomingExtraTokens =
+                  fitResult.content !== null ? estimateTokens(fitResult.content) : 0;
+                if (estimateMessagesTokens(candidateBase) + incomingExtraTokens <= chosenBudgetTokens) {
+                  chosenBaseMessages = candidateBase;
+                  usedPlayWindowContinuation = true;
+                  turnPlayDeltaMessage = deltaTurn.message;
+                  turnPlayNewMemorySnippets = deltaTurn.newMemorySnippets;
+                } else {
+                  this.#playWindows.delete(queueKey);
+                  startingFreshPlayWindow = true;
+                  turnPlaySeedMemorySnippets = [...assemblyState.memorySnippets];
+                }
+              } else {
+                const pendingCp = this.#pendingPlayCheckpoints.get(queueKey);
+                if (pendingCp !== undefined && pendingCp.sessionKey === sessionKey) {
+                  const cpMsg = formatCheckpointUserMessage(pendingCp.summary);
+                  const withCp =
+                    chosenBaseMessages.length >= 2
+                      ? [
+                          ...chosenBaseMessages.slice(0, chosenBaseMessages.length - 1),
+                          cpMsg,
+                          chosenBaseMessages[chosenBaseMessages.length - 1]!,
+                        ]
+                      : [...chosenBaseMessages, cpMsg];
+                  const incomingExtraTokens =
+                    fitResult.content !== null ? estimateTokens(fitResult.content) : 0;
+                  if (estimateMessagesTokens(withCp) + incomingExtraTokens <= chosenBudgetTokens) {
+                    chosenBaseMessages = withCp;
+                  }
+                }
+                startingFreshPlayWindow = true;
+                turnPlaySeedMemorySnippets = [...assemblyState.memorySnippets];
+              }
+            }
+
             lastBaseMessages = chosenBaseMessages;
             lastSegments = chosenSegments;
             lastBudgetTokens = chosenBudgetTokens;
@@ -3899,13 +4358,21 @@ export class EntityLoopRunner {
                 }
               }
             }
-            const deltaParts = renderDynamicProviderDeltaParts(lastDynamicMap, stepNextDynamicMap);
+            const deltaParts = renderDynamicProviderDeltaParts(lastDynamicMap, stepNextDynamicMap, {
+              lineLevelDiff: usedPlayWindowContinuation || startingFreshPlayWindow,
+            });
             const dynamicDelta = deltaParts.map((part) => part.block).join('\n\n');
             let deltaMsg: LlmMessage | null = null;
             let preDeltaStepMessagesBackup: LlmMessage[] | null = null;
             let preDeltaMapBackup: Map<LlmMessage, DynamicProviderDeltaPart[]> | null = null;
 
-            if (step >= 2 && deltaParts.length > 0 && deltaSectionsByMsg.size > 0) {
+            if (
+              !usedPlayWindowContinuation &&
+              !startingFreshPlayWindow &&
+              step >= 2 &&
+              deltaParts.length > 0 &&
+              deltaSectionsByMsg.size > 0
+            ) {
               const newDeltaKeys = new Set(deltaParts.map((part) => part.key));
               const hasOverlap = stepMessages.some((msg) => {
                 const tracked = deltaSectionsByMsg.get(msg);
@@ -4258,6 +4725,16 @@ export class EntityLoopRunner {
         carryOverClaimedStep0Items = [];
 
         // --- Submit LLM step through GlobalScheduler ---
+        liveTrace?.startStep({
+          entityId: scope.entityId,
+          turnId,
+          stepIndex: step,
+          phase: 'step',
+          modelId: stepPreState.modelId,
+          reasoningEffort: stepReasoningEffort,
+          startedAtMs: this.#deps.clock.wallNow(),
+        });
+        const stepDeltaHandler = makeStepDeltaHandler(step);
         const submittedOutcome = await this.#submitLlmStep({
           scope,
           trigger,
@@ -4290,6 +4767,7 @@ export class EntityLoopRunner {
           ...(spec.streamIdleTimeoutMs !== undefined
             ? { streamIdleTimeoutMs: spec.streamIdleTimeoutMs }
             : {}),
+          ...(stepDeltaHandler !== undefined ? { onDelta: stepDeltaHandler } : {}),
           turnSignal: turnAbort.signal,
           ...(step === 0 && onQueued !== undefined
             ? {
@@ -4320,6 +4798,14 @@ export class EntityLoopRunner {
         });
 
         if (!submittedOutcome.ok) {
+          liveTrace?.endStep({
+            entityId: scope.entityId,
+            turnId,
+            stepIndex: step,
+            status: 'failed',
+            finishedAtMs: this.#deps.clock.wallNow(),
+            reasoning: readInternalCapturedReasoning(submittedOutcome.error),
+          });
           // 失败路径也要保留推理（急停/工作戳失效的 halted 路径按 D6 静默退出不写转录）。
           if (!submittedOutcome.halted) {
             appendFailureReasoningStep(
@@ -4373,11 +4859,24 @@ export class EntityLoopRunner {
         const scheduled = submittedOutcome.result;
         lastRequestId = scheduled.requestId;
         lastUsage = scheduled.usage;
+        if (lastUsage !== null && lastUsage.inputTokens > 0) {
+          lastStepReportedInputTokens = lastUsage.inputTokens;
+        }
         lastRawResponse = scheduled.rawText ?? '';
+        liveTraceFinalHint = lastRawResponse;
         lastRawReasoning =
           typeof scheduled.reasoning === 'string' && scheduled.reasoning !== ''
             ? scheduled.reasoning
             : null;
+        liveTrace?.endStep({
+          entityId: scope.entityId,
+          turnId,
+          stepIndex: step,
+          status: 'completed',
+          finishedAtMs: this.#deps.clock.wallNow(),
+          reasoning: lastRawReasoning,
+          text: lastRawResponse,
+        });
 
         // 推理轨迹：**在存活校验之前**采集。
         //
@@ -4461,6 +4960,10 @@ export class EntityLoopRunner {
           // 同一个 GatewayResult 契约，缺了字段就等于新契约在内核出口处被截断。
           ...(typeof scheduled.reasoning === 'string' && scheduled.reasoning !== ''
             ? { reasoning: scheduled.reasoning }
+            : {}),
+          ...(typeof scheduled.reasoningSignature === 'string' &&
+          scheduled.reasoningSignature !== ''
+            ? { reasoningSignature: scheduled.reasoningSignature }
             : {}),
         };
 
@@ -4628,6 +5131,17 @@ export class EntityLoopRunner {
               continue;
             }
           }
+          if (stepResult.text.trim() !== '') {
+            lastStepFinalAssistantMsg = {
+              role: 'assistant',
+              content: stepResult.text,
+              ...(stepReasoning !== null ? { reasoning: stepReasoning } : {}),
+              ...(typeof stepResult.reasoningSignature === 'string' &&
+              stepResult.reasoningSignature !== ''
+                ? { reasoningSignature: stepResult.reasoningSignature }
+                : {}),
+            };
+          }
           lastStepHadNoToolCalls = true;
           break;
         }
@@ -4637,7 +5151,44 @@ export class EntityLoopRunner {
           stepResult.toolCalls,
           makeToolExecContext,
           loopCtx,
-          { allowedToolNames: effectiveAllowedTools, scope },
+          {
+            allowedToolNames: effectiveAllowedTools,
+            scope,
+            ...(liveTrace !== undefined
+              ? {
+                  onToolStart: (call: ToolCall) => {
+                    liveTrace.startTool({
+                      entityId: scope.entityId,
+                      turnId,
+                      stepIndex: step,
+                      callId: call.callId,
+                      name: call.name,
+                      argsSummary:
+                        call.parseError !== undefined && call.rawArguments !== undefined
+                          ? call.rawArguments
+                          : summarizeToolPayload(call.arguments),
+                      startedAtMs: this.#deps.clock.wallNow(),
+                    });
+                  },
+                  onToolEnd: (call: ToolCall, result: ToolExecutionResult) => {
+                    liveTrace.endTool({
+                      entityId: scope.entityId,
+                      turnId,
+                      stepIndex: step,
+                      callId: call.callId,
+                      ok: result.isError !== true,
+                      ...(result.isError === true
+                        ? { errorMessage: result.content }
+                        : { resultSummary: result.content }),
+                      ...(result.images !== undefined && result.images.length > 0
+                        ? { attachedImages: result.images }
+                        : {}),
+                      finishedAtMs: this.#deps.clock.wallNow(),
+                    });
+                  },
+                }
+              : {}),
+          },
         );
 
         const afterToolsLiveness = this.#checkLiveness(
@@ -4679,17 +5230,31 @@ export class EntityLoopRunner {
           ...(typeof stepResult.reasoning === 'string' && stepResult.reasoning !== ''
             ? { reasoning: stepResult.reasoning }
             : {}),
+          ...(typeof stepResult.reasoningSignature === 'string' &&
+          stepResult.reasoningSignature !== ''
+            ? { reasoningSignature: stepResult.reasoningSignature }
+            : {}),
           toolCalls: stepResult.toolCalls,
         });
         recordToolResultStats(toolResults);
-        for (const res of toolResults) {
-          stepMessages.push({
-            role: 'tool',
-            toolCallId: res.callId,
-            name: res.name,
-            content: res.content,
-            ...(res.isError ? { isError: true } : {}),
-          });
+        appendToolResultsWithEphemeralImages(stepMessages, toolResults);
+
+        if (!concluded && nextStep < currentMaxSteps && stepResult.toolCalls.length > 0) {
+          const repeatedNames = new Set<string>();
+          for (const call of stepResult.toolCalls) {
+            const key = buildCanonicalToolCallKey(call.name, call.arguments);
+            const nextCount = (turnToolCallCounts.get(key) ?? 0) + 1;
+            turnToolCallCounts.set(key, nextCount);
+            if ((readModeToolNames.has(call.name) && nextCount >= 2) || nextCount >= 3) {
+              repeatedNames.add(call.name);
+            }
+          }
+          if (repeatedNames.size > 0) {
+            stepMessages.push({
+              role: 'user',
+              content: `[system_reminder] 本回合已重复调用相同参数的工具（${[...repeatedNames].join('、')}）。请直接依据上方已有结果决策并执行下一步行动或结束本回合，不要重复调用相同参数。`,
+            });
+          }
         }
 
         if (concluded) {
@@ -4873,6 +5438,16 @@ export class EntityLoopRunner {
           abortedByStepHook = true;
         } else {
           nextStep += 1;
+          liveTrace?.startStep({
+            entityId: scope.entityId,
+            turnId,
+            stepIndex: wrapStep,
+            phase: 'wrap-up',
+            modelId: wrapPreState.modelId,
+            reasoningEffort: wrapReasoningEffort,
+            startedAtMs: this.#deps.clock.wallNow(),
+          });
+          const wrapDeltaHandler = makeStepDeltaHandler(wrapStep);
           const wrapSubmitted = await this.#submitLlmStep({
             scope,
             trigger,
@@ -4904,10 +5479,19 @@ export class EntityLoopRunner {
             ...(spec.streamIdleTimeoutMs !== undefined
               ? { streamIdleTimeoutMs: spec.streamIdleTimeoutMs }
               : {}),
+            ...(wrapDeltaHandler !== undefined ? { onDelta: wrapDeltaHandler } : {}),
             turnSignal: turnAbort.signal,
           });
 
           if (!wrapSubmitted.ok) {
+            liveTrace?.endStep({
+              entityId: scope.entityId,
+              turnId,
+              stepIndex: wrapStep,
+              status: 'failed',
+              finishedAtMs: this.#deps.clock.wallNow(),
+              reasoning: readInternalCapturedReasoning(wrapSubmitted.error),
+            });
             if (!wrapSubmitted.halted) {
               appendFailureReasoningStep(
                 'wrap-up',
@@ -4957,11 +5541,24 @@ export class EntityLoopRunner {
           const wrapScheduled = wrapSubmitted.result;
           lastRequestId = wrapScheduled.requestId;
           lastUsage = wrapScheduled.usage;
+          if (lastUsage !== null && lastUsage.inputTokens > 0) {
+            lastStepReportedInputTokens = lastUsage.inputTokens;
+          }
           lastRawResponse = wrapScheduled.rawText ?? '';
+          liveTraceFinalHint = lastRawResponse;
           lastRawReasoning =
             typeof wrapScheduled.reasoning === 'string' && wrapScheduled.reasoning !== ''
               ? wrapScheduled.reasoning
               : null;
+          liveTrace?.endStep({
+            entityId: scope.entityId,
+            turnId,
+            stepIndex: wrapStep,
+            status: 'completed',
+            finishedAtMs: this.#deps.clock.wallNow(),
+            reasoning: lastRawReasoning,
+            text: lastRawResponse,
+          });
 
           // D6 收束调用同样是真实发生的一步，按 `phase: 'wrap-up'` 采集。
           appendReasoningStep(
@@ -5142,7 +5739,44 @@ export class EntityLoopRunner {
               wrapPostState.result.toolCalls,
               makeToolExecContext,
               loopCtx,
-              { allowedToolNames: wrapAllowedTools, scope },
+              {
+                allowedToolNames: wrapAllowedTools,
+                scope,
+                ...(liveTrace !== undefined
+                  ? {
+                      onToolStart: (call: ToolCall) => {
+                        liveTrace.startTool({
+                          entityId: scope.entityId,
+                          turnId,
+                          stepIndex: wrapStep,
+                          callId: call.callId,
+                          name: call.name,
+                          argsSummary:
+                            call.parseError !== undefined && call.rawArguments !== undefined
+                              ? call.rawArguments
+                              : summarizeToolPayload(call.arguments),
+                          startedAtMs: this.#deps.clock.wallNow(),
+                        });
+                      },
+                      onToolEnd: (call: ToolCall, result: ToolExecutionResult) => {
+                        liveTrace.endTool({
+                          entityId: scope.entityId,
+                          turnId,
+                          stepIndex: wrapStep,
+                          callId: call.callId,
+                          ok: result.isError !== true,
+                          ...(result.isError === true
+                            ? { errorMessage: result.content }
+                            : { resultSummary: result.content }),
+                          ...(result.images !== undefined && result.images.length > 0
+                            ? { attachedImages: result.images }
+                            : {}),
+                          finishedAtMs: this.#deps.clock.wallNow(),
+                        });
+                      },
+                    }
+                  : {}),
+              },
             );
             const afterWrapToolsCheck = this.#checkLiveness(
               scope.entityId,
@@ -5191,6 +5825,12 @@ export class EntityLoopRunner {
                 content: res.content,
                 ...(res.isError ? { isError: true } : {}),
               });
+            }
+            for (let i = 0; i < stepMessages.length; i += 1) {
+              const existing = stepMessages[i];
+              if (existing !== undefined && isEphemeralVisionUserMessage(existing)) {
+                stepMessages[i] = { role: 'user', content: EPHEMERAL_VISION_RELEASED_TEXT };
+              }
             }
           } else {
             stepMessages.push({
@@ -5475,10 +6115,16 @@ export class EntityLoopRunner {
           (s) => s.channel === UI_SPEECH_CHANNEL,
         );
         const committedPlaySpeeches = effectiveExternalSpeeches.filter(
-          (s) => s.channel !== UI_SPEECH_CHANNEL && !s.channel.startsWith('peer:'),
+          (s) =>
+            s.channel !== UI_SPEECH_CHANNEL &&
+            !s.channel.startsWith('peer:') &&
+            !s.channel.startsWith('group:'),
         );
         const committedPeerSpeeches = effectiveExternalSpeeches.filter((s) =>
           s.channel.startsWith('peer:'),
+        );
+        const committedGroupSpeeches = effectiveExternalSpeeches.filter((s) =>
+          s.channel.startsWith('group:'),
         );
         const uiReplyText =
           commitState.text !== null && commitState.text.trim() !== ''
@@ -5493,6 +6139,10 @@ export class EntityLoopRunner {
         const peerReplyText =
           committedPeerSpeeches.length > 0
             ? committedPeerSpeeches.map((s) => s.text).join('\n')
+            : null;
+        const groupReplyText =
+          committedGroupSpeeches.length > 0
+            ? committedGroupSpeeches.map((s) => s.text).join('\n')
             : null;
         const kernelMemory = scope.memory as unknown as {
           append(entry: MemoryAppend): Promise<void>;
@@ -5665,8 +6315,15 @@ export class EntityLoopRunner {
         }
 
         // commitMode === 'chat-turn' && trigger.allowSilence === true && no chatUserEntries
-        // UI 主动消息落 `'chat'`（由 ui_say 显式发出），游戏/外部渠道发言独立落 `'play_event'`，peer 通道使用 `:peer` 后缀与游戏对话隔离。
-        if (!commitState.silent && (uiReplyText !== null || nonUiText !== null || peerReplyText !== null)) {
+        // UI 主动消息落 `'chat'`（由 ui_say 显式发出），游戏/外部渠道发言独立落 `'play_event'`，peer 通道使用 `:peer` 后缀与游戏对话隔离；
+        // group 通道发言由群聊存储托管，不写入 `turns` 但仍返回 responded 与 externalSpeeches。
+        if (
+          !commitState.silent &&
+          (uiReplyText !== null ||
+            nonUiText !== null ||
+            peerReplyText !== null ||
+            groupReplyText !== null)
+        ) {
           if (uiReplyText !== null) {
             await scope.memory.append({
               kind: 'turn',
@@ -5771,6 +6428,80 @@ export class EntityLoopRunner {
       // ---------------------------------------------------------------------
       if (finalOutcome.status !== 'halted' && finalOutcome.status !== 'failed') {
         const absorbedTriggers = absorbedItems.map((item) => item.trigger);
+        if (
+          (finalOutcome.status === 'responded' || finalOutcome.status === 'silent') &&
+          playWindowEligible &&
+          activePlayWindowKey !== null &&
+          lastProviderId === activePlayWindowKey.providerId &&
+          lastModelId === activePlayWindowKey.modelId &&
+          !absorbedTriggers.some((t) => t.sourceKind === 'ui-user' || t.sourceKind === 'peer')
+        ) {
+          const rawTurnStepMsgs: LlmMessage[] = [
+            ...stepMessages,
+            ...(lastStepFinalAssistantMsg !== null ? [lastStepFinalAssistantMsg] : []),
+          ];
+          const sanitizedStepMsgs = sanitizeTurnMessagesForWindow(rawTurnStepMsgs);
+          if (sanitizedStepMsgs.length === 0) {
+            sanitizedStepMsgs.push({ role: 'assistant', content: '（保持静默）' });
+          }
+          const committedWindowAtMs =
+            committedAtMs > 0 ? committedAtMs : this.#deps.clock.wallNow();
+
+          if (usedPlayWindowContinuation) {
+            const win = this.#playWindows.get(queueKey);
+            if (win !== undefined && isPlaySessionWindowCompatible(win, activePlayWindowKey)) {
+              const startIdx = win.historyMessages.length;
+              if (turnPlayDeltaMessage !== null) {
+                win.historyMessages.push(turnPlayDeltaMessage);
+              }
+              win.historyMessages.push(...sanitizedStepMsgs);
+              win.turnSpans.push({
+                startIdx,
+                endIdx: win.historyMessages.length,
+                turnId,
+                committedAtMs: committedWindowAtMs,
+              });
+              win.lastDynamicMap = new Map(lastDynamicMap);
+              for (const snippet of turnPlayNewMemorySnippets) {
+                win.seenMemorySnippets.add(snippet);
+              }
+              win.lastKnownInputTokens =
+                lastStepReportedInputTokens > 0
+                  ? lastStepReportedInputTokens
+                  : estimateMessagesTokens(win.prefixMessages) +
+                    estimateMessagesTokens(win.historyMessages);
+            }
+          } else if (startingFreshPlayWindow) {
+            this.#pendingPlayCheckpoints.delete(queueKey);
+            const prefixMessages = [...lastBaseMessages];
+            const windowState: PlaySessionWindowState = {
+              entityId: scope.entityId,
+              loopId: spec.loopId,
+              key: activePlayWindowKey,
+              startedAtMs: committedWindowAtMs,
+              prefixMessages,
+              historyMessages: sanitizedStepMsgs,
+              turnSpans: [
+                {
+                  startIdx: 0,
+                  endIdx: sanitizedStepMsgs.length,
+                  turnId,
+                  committedAtMs: committedWindowAtMs,
+                },
+              ],
+              lastDynamicMap: new Map(lastDynamicMap),
+              seenMemorySnippets: new Set(turnPlaySeedMemorySnippets),
+              lastKnownInputTokens:
+                lastStepReportedInputTokens > 0
+                  ? lastStepReportedInputTokens
+                  : estimateMessagesTokens(prefixMessages) +
+                    estimateMessagesTokens(sanitizedStepMsgs),
+              prunedCount: 0,
+              compactionCount: 0,
+            };
+            this.#playWindows.set(queueKey, windowState);
+          }
+        }
         const record: TurnCommittedRecord = {
           entityId: scope.entityId,
           loopId: spec.loopId,
@@ -5829,6 +6560,14 @@ export class EntityLoopRunner {
         },
       );
     } finally {
+      if (liveTrace !== undefined && liveTraceStarted) {
+        liveTrace.endTurn({
+          entityId: scope.entityId,
+          turnId,
+          status: 'aborted',
+          finishedAtMs: this.#deps.clock.wallNow(),
+        });
+      }
       this.#activeTurns.delete(activeEntry);
       cleanupSpecSignal?.();
       disposeScopeAbortHook?.();
@@ -5953,6 +6692,7 @@ export class EntityLoopRunner {
     readonly purpose?: LlmCallPurpose;
     readonly timeoutMs?: number | null;
     readonly streamIdleTimeoutMs?: number;
+    readonly onDelta?: (delta: LlmStreamDelta) => void;
     readonly turnSignal: AbortSignal;
     readonly onQueued?: (queued: { readonly requestId: string; readonly expiresAtMs: number | null }) => void;
   }): Promise<
@@ -6001,6 +6741,7 @@ export class EntityLoopRunner {
         ...(effectiveStreamIdleTimeoutMs !== undefined
           ? { streamIdleTimeoutMs: effectiveStreamIdleTimeoutMs }
           : {}),
+        ...(input.onDelta !== undefined ? { onDelta: input.onDelta } : {}),
         tools: input.tools,
         toolChoice: input.toolChoice,
         assemble: async () => ({
@@ -6121,6 +6862,115 @@ export class EntityLoopRunner {
         return base.inspect();
       },
     };
+  }
+
+  async #compactPlaySessionWindow(input: {
+    readonly win: PlaySessionWindowState;
+    readonly scope: EntityScope;
+    readonly trigger: TriggerEnvelope;
+    readonly stamp: WorkStamp;
+    readonly providerId: string;
+    readonly modelId: string;
+    readonly visibleTools: readonly ToolSchema[];
+    readonly maxInputTokens: number;
+    readonly entityContextWindowTokens: number;
+    readonly lane: SchedulerLane;
+    readonly spec: ResolvedLoopSpec;
+    readonly turnSignal: AbortSignal;
+  }): Promise<
+    | { readonly ok: true; readonly summary: string }
+    | {
+        readonly ok: false;
+        readonly errorCode: string;
+        readonly errorMessage: string;
+        readonly error: unknown;
+      }
+  > {
+    const modelParams = input.scope.config.model.params;
+    const instructionTokens = estimateTokens(PLAY_COMPACTION_INSTRUCTION);
+    const totalTokens =
+      estimateMessagesTokens(input.win.prefixMessages) +
+      estimateMessagesTokens(input.win.historyMessages) +
+      instructionTokens;
+    if (totalTokens > input.maxInputTokens) {
+      prunePlayWindowToolResults(input.win, this.#playWindowConfig);
+    }
+
+    const compactionMessages: LlmMessage[] = [
+      ...input.win.prefixMessages,
+      ...input.win.historyMessages,
+      { role: 'user', content: PLAY_COMPACTION_INSTRUCTION },
+    ];
+    const submitted = await this.#submitLlmStep({
+      scope: input.scope,
+      trigger: input.trigger,
+      stamp: input.stamp,
+      providerId: input.providerId,
+      modelId: input.modelId,
+      messages: compactionMessages,
+      tools: input.visibleTools,
+      toolChoice: 'none',
+      maxOutputTokens: modelParams.maxOutputTokens,
+      reasoningEffort: modelParams.reasoningEffort ?? null,
+      ...this.#stepBudget({
+        scope: input.scope,
+        providerId: input.providerId,
+        modelId: input.modelId,
+        explicitContextWindowTokens: modelParams.contextWindowTokens,
+        baseMaxInputTokens: input.maxInputTokens,
+        fallbackTokens: input.entityContextWindowTokens,
+        boundProviderId: input.scope.config.model.providerId,
+        boundModelId: input.scope.config.model.modelId,
+      }),
+      lane: input.lane,
+      taskType: 'external',
+      allowBackgroundIdle: false,
+      continuationOfTurn: true,
+      purpose: 'play-session-compaction',
+      ...(input.spec.timeoutMs !== undefined ? { timeoutMs: input.spec.timeoutMs } : {}),
+      ...(input.spec.streamIdleTimeoutMs !== undefined
+        ? { streamIdleTimeoutMs: input.spec.streamIdleTimeoutMs }
+        : {}),
+      turnSignal: input.turnSignal,
+    });
+
+    if (!submitted.ok) {
+      if (submitted.halted) {
+        return {
+          ok: false,
+          errorCode: submitted.errorCode,
+          errorMessage: submitted.errorMessage,
+          error: submitted.error,
+        };
+      }
+      this.#reportError(submitted.error, 'play-session-compaction');
+      return { ok: true, summary: buildFallbackCheckpointSummary(input.win) };
+    }
+
+    if (submitted.result.resultCode === 'cancelled') {
+      return {
+        ok: false,
+        errorCode: 'KERNEL_HALTED',
+        errorMessage: '压缩期间回合被取消',
+        error: new WispError('KERNEL_HALTED', '压缩期间回合被取消'),
+      };
+    }
+
+    const postCheck = this.#checkLiveness(input.scope.entityId, input.stamp, input.turnSignal);
+    if (!postCheck.ok) {
+      return {
+        ok: false,
+        errorCode: postCheck.code,
+        errorMessage: postCheck.reason,
+        error: new WispError('KERNEL_HALTED', postCheck.reason),
+      };
+    }
+
+    const text = (submitted.result.rawText ?? '').trim();
+    if (submitted.result.resultCode === 'ok' && text !== '') {
+      return { ok: true, summary: text };
+    }
+    return { ok: true, summary: buildFallbackCheckpointSummary(input.win) };
   }
 
   #reportError(err: unknown, context: string): void {

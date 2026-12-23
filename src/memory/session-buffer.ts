@@ -410,6 +410,30 @@ export class SessionMemoryBuffer {
     return Object.freeze(state.items.slice());
   }
 
+  /** 非破坏性拍取全部活跃会话快照（供退出落盘与周期检查点使用，不清空内存）。 */
+  snapshotAllActive(nowMs: number): readonly DistillBatch[] {
+    const out: DistillBatch[] = [];
+    for (const state of this.#sessions.values()) {
+      out.push(
+        Object.freeze({
+          entityId: state.meta.entityId,
+          sessionId: state.meta.sessionId,
+          batchIndex: state.batchIndex,
+          pluginId: state.meta.pluginId,
+          gameId: state.meta.gameId,
+          saveKey: state.meta.saveKey,
+          worldKey: state.meta.worldKey,
+          worldLabel: state.meta.worldLabel,
+          startedAtMs: state.lastCheckpointAtMs,
+          endedAtMs: nowMs,
+          reason: 'disconnect' as const,
+          items: Object.freeze(state.items.slice()),
+        }),
+      );
+    }
+    return Object.freeze(out);
+  }
+
   clearEntity(entityId: string): void {
     this.#sessions.delete(entityId);
   }

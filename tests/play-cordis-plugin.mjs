@@ -79,14 +79,14 @@ function makeFakePersona(entityId) {
   return {
     files: {
       'IDENTITY.md': `Identity of ${entityId}`,
-      'CONDUCT.md': 'Stay honest.',
+      'SAFETY.md': 'Stay honest.',
       'SPEECH_STYLE.md': 'Concise.',
       'RELATIONSHIPS.md': 'Teacher',
     },
     fingerprint: `fp-${entityId}`,
     bytes: {
       'IDENTITY.md': 16,
-      'CONDUCT.md': 12,
+      'SAFETY.md': 12,
       'SPEECH_STYLE.md': 8,
       'RELATIONSHIPS.md': 7,
     },
@@ -338,7 +338,7 @@ await test('1. 纯对话实体无游戏/无候选时看到零个 play_* 工具�
     const providers = rt.rootCtx.prompts.listContextProviders('main', scope.ctx);
     const playProvider = providers.find((p) => p.name === 'play-situation');
     assert.ok(playProvider !== undefined, '应已注册 play-situation 动态上下文提供器');
-    assert.equal(playProvider.order, 30);
+    assert.equal(playProvider.order, 36);
 
     const rendered = await playProvider.render(scope, trigger);
     assert.equal(rendered, null, '纯对话实体 play-situation 必须返回 null（零提示词污染）');

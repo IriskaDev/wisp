@@ -71,7 +71,7 @@ export const VFS_CONTEXT_NAME = 'vfs-tools';
 
 const VFS_TOOL_NAME_SET: ReadonlySet<string> = new Set(VFS_TOOL_NAMES);
 
-const VFS_CONTEXT_ORDER = 30;
+const VFS_CONTEXT_ORDER = 20;
 const MAX_PATH_ARG_CHARS = 200;
 const MAX_GLOB_CHARS = 120;
 const MAX_PATTERN_CHARS = 256;

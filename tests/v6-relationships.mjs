@@ -45,7 +45,7 @@ async function makePersonaDir(relationships) {
   const dir = join(root, 'persona');
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, 'IDENTITY.md'), BASE.identity, 'utf8');
-  await writeFile(join(dir, 'CONDUCT.md'), BASE.conduct, 'utf8');
+  await writeFile(join(dir, 'SAFETY.md'), BASE.conduct, 'utf8');
   await writeFile(join(dir, 'SPEECH_STYLE.md'), BASE.speechStyle, 'utf8');
   if (relationships !== undefined) {
     await writeFile(join(dir, 'RELATIONSHIPS.md'), relationships, 'utf8');
@@ -159,7 +159,7 @@ try {
 // ===========================================================================
 console.log('\n=== 四文件分别缺失 ===');
 
-for (const name of ['IDENTITY.md', 'CONDUCT.md', 'SPEECH_STYLE.md', 'RELATIONSHIPS.md']) {
+for (const name of ['IDENTITY.md', 'SAFETY.md', 'SPEECH_STYLE.md', 'RELATIONSHIPS.md']) {
   const fixture = await makePersonaDir('与用户：初识。\n');
   try {
     await unlink(join(fixture.dir, name));
@@ -229,7 +229,7 @@ console.log('\n=== IDENTITY / CONDUCT 空 ===');
 
 for (const [name, key] of [
   ['IDENTITY.md', 'identity'],
-  ['CONDUCT.md', 'conduct'],
+  ['SAFETY.md', 'conduct'],
 ]) {
   const fixture = await makePersonaDir('');
   try {
@@ -364,6 +364,33 @@ for (const value of variants) {
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
+}
+
+// ===========================================================================
+// 旧文件名 CONDUCT.md 自动迁移为 SAFETY.md
+// ===========================================================================
+console.log('\n=== 旧 CONDUCT.md 自动迁移 ===');
+
+const legacyRoot = await mkdtemp(join(tmpdir(), 'wisp-v6-legacy-'));
+const legacyDir = join(legacyRoot, 'persona');
+try {
+  await mkdir(legacyDir, { recursive: true });
+  await writeFile(join(legacyDir, 'IDENTITY.md'), BASE.identity, 'utf8');
+  await writeFile(join(legacyDir, 'CONDUCT.md'), BASE.conduct, 'utf8');
+  await writeFile(join(legacyDir, 'SPEECH_STYLE.md'), BASE.speechStyle, 'utf8');
+  await writeFile(join(legacyDir, 'RELATIONSHIPS.md'), '与用户：初识。\n', 'utf8');
+
+  const migrated = await persona.loadPersona(legacyDir, VERSIONS);
+  eq('V6 · 旧 CONDUCT.md 内容读取到 SAFETY.md', migrated.content.files['SAFETY.md'], BASE.conduct);
+  const safetyOnDisk = await readFile(join(legacyDir, 'SAFETY.md'), 'utf8');
+  eq('V6 · 磁盘已生成 SAFETY.md', safetyOnDisk, BASE.conduct);
+  const legacyStillExists = await stat(join(legacyDir, 'CONDUCT.md')).then(
+    () => true,
+    () => false,
+  );
+  eq('V6 · 旧 CONDUCT.md 已被移除', legacyStillExists, false);
+} finally {
+  await rm(legacyRoot, { recursive: true, force: true });
 }
 
 summary('V6');

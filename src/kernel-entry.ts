@@ -27,6 +27,11 @@ import {
 } from './core-plugin/index.js';
 import playPlugin, { type PlayAutonomyScheduler } from './builtin-plugins/play/index.js';
 import type { PlayBroker } from './play/broker.js';
+import type { PlayGoalStore } from './play/goal-store.js';
+import {
+  PlayRestartHandoffStore,
+  type PlayRestartHandoffGoalInput,
+} from './play/restart-handoff.js';
 import { WorldNotesStore } from './play/world-notes.js';
 import {
   SessionMemoryBuffer,
@@ -171,17 +176,53 @@ async function main(): Promise<void> {
             entityPolicy: policy.entities[entityId] ?? policy.entityDefaults,
           };
         },
+        liveTrace: kernel.liveTrace,
         onLog: (msg) => process.stderr.write(`${msg}\n`),
       });
 
       let playBroker: PlayBroker | null = null;
+      let playGoals: PlayGoalStore | null = null;
       let playAutonomyScheduler: PlayAutonomyScheduler | null = null;
       let restoreCancelled = false;
+      let shuttingDown = false;
+      let shutdownFlushed = false;
+      let lastPeriodicHandoffFlushMs = 0;
+
+      const restartHandoff = new PlayRestartHandoffStore({ dataDir: kernel.dataDir });
+      restartHandoff.loadSync();
+
+      const flushRestartHandoffSync = (includePendingDistill: boolean): void => {
+        const nowMs = Date.now();
+        const goalInputs: PlayRestartHandoffGoalInput[] = [];
+        if (playGoals !== null && playBroker !== null) {
+          for (const snap of playGoals.listActiveSnapshots()) {
+            const active = playBroker.activeWorldOf(snap.entityId);
+            if (active === null || active.pluginId !== snap.pluginId) continue;
+            goalInputs.push({
+              entityId: snap.entityId,
+              pluginId: snap.pluginId,
+              worldKey: active.worldKey,
+              worldLabel: active.worldLabel,
+              goal: snap.goal,
+            });
+          }
+        }
+        const batches = sessionBuffer.snapshotAllActive(nowMs);
+        if (goalInputs.length === 0 && batches.length === 0 && !includePendingDistill) return;
+        restartHandoff.saveInterruptSnapshots({
+          goals: goalInputs,
+          batches,
+          includePendingDistill,
+          nowMs,
+        });
+      };
 
       // 挂载共享游戏领域插件 `@wisp/play`（提供 `ctx.play` + `play.*` RPC + 游玩工具与自主节律调度）
       host.rootCtx.plugin(playPlugin, {
         dataDir: kernel.dataDir,
         worldNotesStore: worldNotes,
+        restartHandoffStore: restartHandoff,
+        isShuttingDown: () => shuttingDown,
         entityDeleting: (entityId) => {
           const rt = kernel.entityManager().get(entityId);
           return rt !== undefined && rt.status === 'deleting';
@@ -231,6 +272,13 @@ async function main(): Promise<void> {
         },
         onBrokerReady: (broker) => {
           playBroker = broker;
+          kernel.setPlaySessionChecker((entityId) => broker.activeWorldOf(entityId) !== null);
+          kernel.setPlayWorldLabelResolver(
+            (entityId) => broker.activeWorldOf(entityId)?.worldLabel ?? null,
+          );
+        },
+        onGoalsReady: (goals) => {
+          playGoals = goals;
         },
         onAutonomySchedulerReady: (scheduler) => {
           playAutonomyScheduler = scheduler;
@@ -240,6 +288,12 @@ async function main(): Promise<void> {
       // 通过 `turn/post-commit` 钩子喂入游玩高光缓冲并在达到长局阈值时触发分段提炼
       host.rootCtx.on('turn/post-commit', (record: TurnCommittedRecord) => {
         if (record.loopKind !== 'main') return;
+        if (
+          record.trigger.meta['channel'] === 'group' ||
+          record.trigger.meta['inWorldSession'] === false
+        ) {
+          return;
+        }
         if (sessionBuffer.activeSession(record.entityId) === null) return;
 
         captureCommittedTurnForSessionBuffer(sessionBuffer, record);
@@ -252,6 +306,11 @@ async function main(): Promise<void> {
             );
           });
         }
+        const nowFlushMs = Date.now();
+        if (nowFlushMs - lastPeriodicHandoffFlushMs >= 60_000) {
+          lastPeriodicHandoffFlushMs = nowFlushMs;
+          flushRestartHandoffSync(false);
+        }
       });
 
       kernel.onEntityStatusChange((entityId, status) => {
@@ -259,6 +318,7 @@ async function main(): Promise<void> {
         if (status === 'deleting') {
           distiller.cancelEntity(entityId, 'entity-deleting');
           sessionBuffer.clearEntity(entityId);
+          restartHandoff.clearEntity(entityId);
           worldNotes.clearCacheForEntity(entityId);
         } else if (status === 'paused') {
           distiller.cancelEntity(entityId, 'entity-paused');
@@ -308,14 +368,31 @@ async function main(): Promise<void> {
       registerPluginControlV2(host.rootCtx, pluginLoader);
 
       onShutdown = () => {
+        shuttingDown = true;
+        if (!shutdownFlushed) {
+          shutdownFlushed = true;
+          flushRestartHandoffSync(true);
+        }
         restoreCancelled = true;
         distiller.cancelAll();
         sessionBuffer.clearAll();
       };
       kernel.onBeforeStop(async () => {
+        shuttingDown = true;
+        if (!shutdownFlushed) {
+          shutdownFlushed = true;
+          flushRestartHandoffSync(true);
+        }
         restoreCancelled = true;
         distiller.cancelAll();
         sessionBuffer.clearAll();
+        if (playBroker !== null) {
+          for (const rt of kernel.entityManager().list()) {
+            await playBroker
+              .performLeave(rt.config.id, { reason: '内核停止' })
+              .catch(() => undefined);
+          }
+        }
         await pluginLoader.disposeAll();
       });
 
@@ -328,16 +405,68 @@ async function main(): Promise<void> {
         `[kernel] Cordis 插件系统已就绪，已加载外部插件 ${activeCount}/${loaded.length} 个\n`,
       );
 
-      // 外部插件就绪后异步恢复重启前在世界里的实体存档（可取消；halted 时延后至 kernel/resume，且跳过 paused/deleting 实体）
+      // 补提炼上次重启/异常中断遗留的未结算游玩高光缓冲批次
+      const recoveredBatches = restartHandoff.drainPendingDistillBatches();
+      if (recoveredBatches.length > 0) {
+        process.stderr.write(
+          `[kernel] 检测到 ${recoveredBatches.length} 个上次中断前未提炼的游玩缓冲批次，排入后台补提炼\n`,
+        );
+        for (const batch of recoveredBatches) {
+          void distiller
+            .enqueue(batch)
+            .then((outcome) => {
+              if (
+                !outcome.ok &&
+                outcome.status !== 'cancelled' &&
+                outcome.status !== 'dropped-stale' &&
+                outcome.status !== 'dropped-inactive'
+              ) {
+                process.stderr.write(
+                  `[kernel] 中断补提炼未落库（${batch.entityId}，${outcome.status}）：${outcome.reason ?? ''}\n`,
+                );
+              }
+            })
+            .catch((err: unknown) => {
+              process.stderr.write(
+                `[kernel] 中断补提炼异常（${batch.entityId}）：${errorMessage(err)}\n`,
+              );
+            });
+        }
+      }
+
+      // 外部插件就绪后，默认不再在启动时自动把实体拉进游戏世界，
+      // 而是将上次异常退出遗留的陈旧在场状态重置为 idle，等待用户显式通过按钮或对话邀请进服。
+      // 如需旧版自动回服行为，可显式设置环境变量 WISP_AUTO_REJOIN_ON_STARTUP=1。
       if (playBroker !== null) {
         const brokerRef: PlayBroker = playBroker;
+        const autoRejoinOnStartup = process.env['WISP_AUTO_REJOIN_ON_STARTUP'] === '1';
         let restoreStarted = false;
-        const runStartupRestore = (): void => {
+        const runStartupReconcile = (): void => {
           if (restoreStarted || restoreCancelled) return;
-          if (kernel.status().halted) return;
+          if (autoRejoinOnStartup && kernel.status().halted) return;
           restoreStarted = true;
           void (async () => {
             try {
+              if (!autoRejoinOnStartup) {
+                let resetTotal = 0;
+                for (const rt of kernel.entityManager().list()) {
+                  if (restoreCancelled) break;
+                  try {
+                    const r = await brokerRef.reconcileStaleOnStartup(rt.config.id);
+                    resetTotal += r.reset;
+                  } catch (err: unknown) {
+                    process.stderr.write(
+                      `[kernel] 重置 ${rt.config.id} 陈旧在场状态失败：${errorMessage(err)}\n`,
+                    );
+                  }
+                }
+                if (resetTotal > 0) {
+                  process.stderr.write(
+                    `[kernel] 启动核对：已将 ${resetTotal} 份陈旧在场存档重置为未入场（不自动进服）\n`,
+                  );
+                }
+                return;
+              }
               let restoredTotal = 0;
               let skippedTotal = 0;
               for (const rt of kernel.entityManager().list()) {
@@ -360,20 +489,20 @@ async function main(): Promise<void> {
                 );
               }
             } catch (err: unknown) {
-              process.stderr.write(`[kernel] 重启恢复流程失败：${errorMessage(err)}\n`);
+              process.stderr.write(`[kernel] 启动游玩状态核对失败：${errorMessage(err)}\n`);
             }
           })();
         };
 
-        if (kernel.status().halted) {
+        if (autoRejoinOnStartup && kernel.status().halted) {
           const disposeResumeRestore = host.rootCtx.on('kernel/resume', () => {
             disposeResumeRestore();
             setImmediate(() => {
-              runStartupRestore();
+              runStartupReconcile();
             });
           });
         } else {
-          runStartupRestore();
+          runStartupReconcile();
         }
       }
     } catch (err: unknown) {

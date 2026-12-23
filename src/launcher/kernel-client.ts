@@ -135,6 +135,8 @@ export class KernelClient {
   #closing = false;
   /** CLI 专用的原始消息订阅；**绝不注册为 IPC 通道**（design §10.2）。 */
   readonly #rawListeners = new Set<(text: string) => void>();
+  /** 结构化服务端通知订阅（主进程按白名单方法过滤并投影后再转发给渲染层）。 */
+  readonly #notificationListeners = new Set<(method: string, params: unknown) => void>();
   readonly #lifecycleListeners = new Set<(state: KernelLifecycle, status: KernelClientStatus) => void>();
 
   constructor(options: KernelClientOptions) {
@@ -178,6 +180,15 @@ export class KernelClient {
   onRawMessage(listener: (text: string) => void): () => void {
     this.#rawListeners.add(listener);
     return () => this.#rawListeners.delete(listener);
+  }
+
+  /**
+   * 订阅内核主动发出的 JSON-RPC 通知（无 id，含 method/params）。
+   * 仅限主进程按白名单 method 投影后使用，绝不把原始通知直接透传给渲染层。
+   */
+  onNotification(listener: (method: string, params: unknown) => void): () => void {
+    this.#notificationListeners.add(listener);
+    return () => this.#notificationListeners.delete(listener);
   }
 
   /** 订阅生命周期变化（主进程用；CLI 只是拿它判崩溃退出）。 */
@@ -599,7 +610,17 @@ export class KernelClient {
       }
       return;
     }
-    // 通知（如 test.checkpoint）当前 UI 不需要；不转发给 renderer
+    if (id === undefined && typeof record['method'] === 'string') {
+      const method = record['method'];
+      const params = record['params'];
+      for (const listener of this.#notificationListeners) {
+        try {
+          listener(method, params);
+        } catch {
+          /* 单个通知订阅者异常不影响传输 */
+        }
+      }
+    }
   }
 
   #attachLifecycleWatchers(child: ChildProcess): void {

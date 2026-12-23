@@ -96,7 +96,15 @@
         </div>
         <div class="rail-search">
           <span class="search-icon" data-icon="search"></span>
-          <input type="search" id="companion-filter" placeholder="搜索伙伴…" aria-label="搜索伙伴" />
+          <input type="search" id="companion-filter" placeholder="搜索群聊或伙伴…" aria-label="搜索伙伴" />
+        </div>
+        <div class="rail-subhead">
+          <span>群聊</span>
+          <button type="button" class="btn ghost btn-xs" id="group-new">新建群</button>
+        </div>
+        <ul class="group-list" id="group-list"></ul>
+        <div class="rail-subhead">
+          <span>伙伴</span>
         </div>
         <ul class="companion-list" id="entity-list"></ul>
         <button type="button" class="btn primary block" id="entity-new">
@@ -145,6 +153,8 @@
 
         <div class="chat-turns" id="chat-turns" role="log" aria-live="polite"></div>
 
+        <div class="group-mention-bar is-hidden" id="group-mention-bar"></div>
+
         <form class="chat-compose" id="chat-form" autocomplete="off">
           <textarea
             id="chat-input"
@@ -176,20 +186,92 @@
           <button type="button" class="insp-tab is-active" data-insp="profile" role="tab">档案</button>
           <button type="button" class="insp-tab" data-insp="memory" role="tab">记忆</button>
           <button type="button" class="insp-tab" data-insp="play" role="tab">游玩</button>
+          <button type="button" class="insp-tab" data-insp="mind" role="tab">
+            思绪<span class="tab-badge" id="insp-mind-badge" hidden></span>
+          </button>
         </div>
 
         <div class="inspector-body">
           <div class="insp-panel is-active" data-insp-panel="profile">
             <section class="detail" id="entity-detail">
-              <h3 id="ed-title">档案</h3>
+              <div class="ed-profile-head" id="ed-profile-head">
+                <div class="ed-profile-avatar" id="ed-avatar"></div>
+                <div class="ed-profile-meta">
+                  <h3 id="ed-title">档案</h3>
+                  <button type="button" class="btn ed-avatar-btn" id="ed-avatar-btn" hidden>换头像</button>
+                </div>
+              </div>
               <dl class="kv" id="ed-kv"></dl>
               <div id="ed-persona" class="persona-stack"></div>
+              <div class="autonomy-card is-hidden" id="ed-autonomy">
+                <div class="autonomy-row">
+                  <label class="autonomy-title" for="ed-autonomy-enabled">
+                    <input type="checkbox" id="ed-autonomy-enabled" />
+                    <span>自主活动</span>
+                  </label>
+                  <span class="autonomy-pill" id="ed-autonomy-status">已关闭</span>
+                </div>
+                <p class="hint autonomy-hint">开启后，不在游戏世界里时她可自主去群聊、私聊你、进世界玩或安静摸鱼。</p>
+                <div class="autonomy-sub" id="ed-autonomy-opts">
+                  <label class="autonomy-field">
+                    <span>间隔(分)</span>
+                    <input type="number" id="ed-autonomy-interval" min="3" max="240" value="20" />
+                  </label>
+                  <div class="autonomy-checks">
+                    <label><input type="checkbox" id="ed-autonomy-group" checked /> 群聊发言</label>
+                    <label><input type="checkbox" id="ed-autonomy-dm" checked /> 主动私聊</label>
+                    <label><input type="checkbox" id="ed-autonomy-play" checked /> 自主进游戏</label>
+                  </div>
+                  <div class="autonomy-quiet">
+                    <span>安静时段</span>
+                    <input type="number" id="ed-autonomy-q-start" min="0" max="23" placeholder="如 23" />
+                    <span>至</span>
+                    <input type="number" id="ed-autonomy-q-end" min="0" max="23" placeholder="如 8" />
+                  </div>
+                  <div class="autonomy-foot">
+                    <button type="button" class="btn ghost btn-xs" id="ed-autonomy-trigger">现在自主决定一次</button>
+                    <span class="hint" id="ed-autonomy-msg" role="status"></span>
+                  </div>
+                </div>
+              </div>
               <!-- Phase 2-A：伙伴生命周期 -->
               <div class="lifecycle-actions" id="ed-lifecycle">
                 <button type="button" class="btn" id="ed-toggle-status">暂停伙伴</button>
                 <button type="button" class="btn" id="ed-edit">编辑档案</button>
                 <button type="button" class="btn" id="ed-delete">归档伙伴</button>
                 <p class="hint" id="ed-lifecycle-hint"></p>
+              </div>
+            </section>
+            <section class="detail is-hidden" id="group-detail">
+              <div class="gd-head">
+                <h3 id="gd-title">群聊</h3>
+                <p class="hint" id="gd-sub"></p>
+              </div>
+              <div class="gd-section">
+                <div class="gd-label">群成员</div>
+                <ul class="gd-members" id="gd-members"></ul>
+              </div>
+              <div class="gd-section gd-settings">
+                <div class="gd-turns-row">
+                  <label class="autonomy-field" for="gd-max-turns">
+                    <span>连续互怼上限</span>
+                    <input type="number" id="gd-max-turns" min="1" max="100" value="8" />
+                  </label>
+                  <label class="gd-check">
+                    <input type="checkbox" id="gd-unlimited" />
+                    <span>无上限</span>
+                  </label>
+                </div>
+                <label class="gd-check">
+                  <input type="checkbox" id="gd-mute-playing" checked />
+                  <span>在游戏中时免打扰（除非 @ 她）</span>
+                </label>
+                <p class="hint" id="gd-save-msg" role="status"></p>
+              </div>
+              <div class="lifecycle-actions">
+                <button type="button" class="btn" id="gd-nudge">抛个话头</button>
+                <button type="button" class="btn" id="gd-edit">编辑群聊</button>
+                <button type="button" class="btn danger" id="gd-delete">解散群聊</button>
               </div>
             </section>
           </div>
@@ -242,7 +324,10 @@
                 </button>
               </div>
               <ul class="list" id="insp-play-list"></ul>
-              <button type="button" class="btn" id="insp-play-leave" disabled>让它退出世界</button>
+              <div class="insp-play-actions">
+                <button type="button" class="btn primary" id="insp-play-join" disabled>让它进入世界</button>
+                <button type="button" class="btn" id="insp-play-leave" disabled>让它退出世界</button>
+              </div>
 
               <!-- 实体级游玩配置：每个已接入的游玩插件一个折叠项 -->
               <details class="memory-section insp-play-configs" id="insp-play-configs" open>
@@ -270,6 +355,29 @@
                 <ul class="list list-compact" id="insp-notes-list"></ul>
               </details>
               <p class="hint" id="insp-play-hint"></p>
+            </section>
+          </div>
+          <div class="insp-panel" data-insp-panel="mind">
+            <section class="insp-mind" id="insp-mind">
+              <div class="insp-play-head">
+                <h3>思绪监视</h3>
+                <div class="insp-mind-head-actions">
+                  <button type="button" class="icon-btn" id="insp-mind-popout" title="独立置顶小窗">
+                    <span data-icon="popout"></span>
+                  </button>
+                  <button type="button" class="icon-btn" id="insp-mind-refresh" title="刷新思绪">
+                    <span data-icon="refresh"></span>
+                  </button>
+                </div>
+              </div>
+              <div class="mind-filters" id="insp-mind-filters" role="group" aria-label="思绪轨道筛选">
+                <button type="button" class="mind-filter-btn is-active" data-track="all">全部</button>
+                <button type="button" class="mind-filter-btn" data-track="world">世界</button>
+                <button type="button" class="mind-filter-btn" data-track="subbrain">后台</button>
+                <button type="button" class="mind-filter-btn" data-track="chat">桌面</button>
+              </div>
+              <div class="mind-feed" id="insp-mind-feed" role="log" aria-live="polite"></div>
+              <p class="hint" id="insp-mind-hint"></p>
             </section>
           </div>
         </div>
@@ -311,7 +419,10 @@
             <select id="play-entity"></select>
           </div>
           <ul class="list" id="play-status"></ul>
-          <button type="button" class="btn" id="play-leave">让它退出世界</button>
+          <div class="card-actions">
+            <button type="button" class="btn primary" id="play-join" disabled>让它进入世界</button>
+            <button type="button" class="btn" id="play-leave" disabled>让它退出世界</button>
+          </div>
           <p class="hint" id="play-status-hint"></p>
         </article>
 
@@ -407,19 +518,6 @@
         <ul id="status-entities" class="list list-compact"></ul>
       </article>
 
-      <!-- Phase 2-A：运行监控（配额窗口 + 调用与延迟指标） -->
-      <article class="card card-wide" id="monitor-quota-card">
-        <h2 class="card-title">配额与并发窗口</h2>
-        <div class="monitor-grid" id="monitor-quota"></div>
-        <p class="hint" id="monitor-quota-hint"></p>
-      </article>
-
-      <article class="card card-wide" id="monitor-metrics-card">
-        <h2 class="card-title">调用与延迟指标</h2>
-        <div class="monitor-grid" id="monitor-metrics"></div>
-        <p class="hint" id="monitor-metrics-hint"></p>
-      </article>
-
       <!-- 诊断开关：模型思考过程采集 -->
       <article class="card card-wide" id="diag-reasoning-card">
         <h2 class="card-title">思考过程采集</h2>
@@ -431,6 +529,27 @@
       </article>
     </section>
   </main>
+
+  <!-- ===================== 独立置顶思绪小窗（仅 `#mind-popout` 启用） ===================== -->
+  <section class="mind-popout-shell is-hidden" id="mind-popout-shell" aria-label="独立思绪监视">
+    <div class="mind-popout-bar">
+      <select id="popout-entity-select" class="mind-popout-select" aria-label="选择伙伴"></select>
+      <button type="button" class="btn mind-pin-btn" id="popout-pin-btn" title="切换窗口置顶">
+        <span class="btn-icon" data-icon="pin"></span>
+        <span id="popout-pin-text">置顶</span>
+      </button>
+      <button type="button" class="icon-btn" id="popout-mind-refresh" title="刷新思绪">
+        <span data-icon="refresh"></span>
+      </button>
+    </div>
+    <div class="mind-filters" id="popout-mind-filters" role="group" aria-label="思绪轨道筛选">
+      <button type="button" class="mind-filter-btn is-active" data-track="all">全部</button>
+      <button type="button" class="mind-filter-btn" data-track="world">世界</button>
+      <button type="button" class="mind-filter-btn" data-track="subbrain">后台</button>
+      <button type="button" class="mind-filter-btn" data-track="chat">桌面</button>
+    </div>
+    <div class="mind-feed mind-popout-feed" id="popout-mind-feed" role="log" aria-live="polite"></div>
+  </section>
 
   <!-- ===================== 覆盖层 ===================== -->
 
@@ -543,8 +662,18 @@
           <input id="ef-name" type="text" maxlength="80" required placeholder="例如 阿罗娜" />
         </div>
         <div class="field">
-          <label>头像色</label>
-          <div class="avatar-picker" id="ef-avatar-picker"></div>
+          <label>头像</label>
+          <div class="avatar-editor">
+            <div id="ef-avatar-preview"></div>
+            <div class="avatar-editor-controls">
+              <div class="avatar-editor-actions">
+                <button type="button" class="btn" id="ef-avatar-pick">上传图片</button>
+                <button type="button" class="btn" id="ef-avatar-clear" disabled>恢复默认</button>
+              </div>
+              <div class="avatar-picker" id="ef-avatar-picker"></div>
+            </div>
+          </div>
+          <p class="hint">支持 PNG / JPG / WebP，自动居中裁切为正方形</p>
         </div>
         <div class="field">
           <label for="ef-provider">服务商</label>
@@ -584,6 +713,67 @@
             <label for="ef-timeout">超时（毫秒）</label>
             <input id="ef-timeout" type="number" min="1000" step="1000" placeholder="120000" />
           </div>
+          <div class="field">
+            <label for="ef-reasoning">思考强度</label>
+            <select id="ef-reasoning">
+              <option value="">服务端默认（不传参数）</option>
+              <option value="none">关闭（none）</option>
+              <option value="low">低（low）</option>
+              <option value="medium">中（medium）</option>
+              <option value="high">高（high）</option>
+              <option value="max">最高（max）</option>
+            </select>
+            <p class="hint">统一作用于桌面对话、世界游玩与后台整理；展开下方可按场景分别调整。</p>
+          </div>
+          <details class="effort-overrides" id="ef-reasoning-overrides">
+            <summary>按场景覆写思考强度（可选）</summary>
+            <div class="effort-overrides-grid">
+              <div class="field">
+                <label for="ef-reasoning-world">世界游玩</label>
+                <select id="ef-reasoning-world">
+                  <option value="">跟随主设置</option>
+                  <option value="none">关闭（none）</option>
+                  <option value="low">低（low）</option>
+                  <option value="medium">中（medium）</option>
+                  <option value="high">高（high）</option>
+                  <option value="max">最高（max）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ef-reasoning-quick">快速反应</label>
+                <select id="ef-reasoning-quick">
+                  <option value="">跟随主设置</option>
+                  <option value="none">关闭（none）</option>
+                  <option value="low">低（low）</option>
+                  <option value="medium">中（medium）</option>
+                  <option value="high">高（high）</option>
+                  <option value="max">最高（max）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ef-reasoning-reflection">自我复盘</label>
+                <select id="ef-reasoning-reflection">
+                  <option value="">跟随主设置</option>
+                  <option value="none">关闭（none）</option>
+                  <option value="low">低（low）</option>
+                  <option value="medium">中（medium）</option>
+                  <option value="high">高（high）</option>
+                  <option value="max">最高（max）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ef-reasoning-distill">记忆提炼</label>
+                <select id="ef-reasoning-distill">
+                  <option value="">跟随主设置</option>
+                  <option value="none">关闭（none）</option>
+                  <option value="low">低（low）</option>
+                  <option value="medium">中（medium）</option>
+                  <option value="high">高（high）</option>
+                  <option value="max">最高（max）</option>
+                </select>
+              </div>
+            </div>
+          </details>
         </details>
       </div>
 
@@ -591,7 +781,7 @@
       <div class="wizard-step" data-step="2">
         <div class="wizard-tabs" role="tablist">
           <button type="button" class="wiz-tab is-active" data-persona="identity">身份</button>
-          <button type="button" class="wiz-tab" data-persona="conduct">行为准则</button>
+          <button type="button" class="wiz-tab" data-persona="conduct">安全准则</button>
           <button type="button" class="wiz-tab" data-persona="speech">说话风格</button>
           <button type="button" class="wiz-tab" data-persona="relationships">关系</button>
         </div>
@@ -644,6 +834,20 @@
 
       <div class="edit-pane is-active" data-edit-pane="basic">
         <div class="field">
+          <label>头像</label>
+          <div class="avatar-editor">
+            <div id="ee-avatar-preview"></div>
+            <div class="avatar-editor-controls">
+              <div class="avatar-editor-actions">
+                <button type="button" class="btn" id="ee-avatar-pick">上传图片</button>
+                <button type="button" class="btn" id="ee-avatar-clear" disabled>恢复默认</button>
+              </div>
+              <div class="avatar-picker" id="ee-avatar-picker"></div>
+            </div>
+          </div>
+          <p class="hint">支持 PNG / JPG / WebP，自动居中裁切为正方形；可随时切回默认首字与配色</p>
+        </div>
+        <div class="field">
           <label for="ee-name">名称</label>
           <input id="ee-name" type="text" maxlength="80" placeholder="例如 阿罗娜" />
         </div>
@@ -691,12 +895,74 @@
           <label for="ee-timeout">超时（毫秒）</label>
           <input id="ee-timeout" type="number" min="1" max="120000" step="1000" placeholder="30000" />
         </div>
+        <div class="field">
+          <label for="ee-reasoning">思考强度</label>
+          <select id="ee-reasoning">
+            <option value="">服务端默认（不传参数）</option>
+            <option value="none">关闭（none）</option>
+            <option value="low">低（low）</option>
+            <option value="medium">中（medium）</option>
+            <option value="high">高（high）</option>
+            <option value="max">最高（max）</option>
+          </select>
+          <p class="hint">统一作用于桌面对话、世界游玩与后台整理；不设置场景覆写时不会隐式降级。</p>
+        </div>
+        <details class="effort-overrides" id="ee-reasoning-overrides">
+          <summary>按场景覆写思考强度（可选，默认跟随主设置）</summary>
+          <div class="effort-overrides-grid">
+            <div class="field">
+              <label for="ee-reasoning-world">世界游玩（常规游戏对话与行动）</label>
+              <select id="ee-reasoning-world">
+                <option value="">跟随主设置</option>
+                <option value="none">关闭（none）</option>
+                <option value="low">低（low）</option>
+                <option value="medium">中（medium）</option>
+                <option value="high">高（high）</option>
+                <option value="max">最高（max）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ee-reasoning-quick">快速反应（紧急事件 / 巡检 / 收束发话）</label>
+              <select id="ee-reasoning-quick">
+                <option value="">跟随主设置</option>
+                <option value="none">关闭（none）</option>
+                <option value="low">低（low）</option>
+                <option value="medium">中（medium）</option>
+                <option value="high">高（high）</option>
+                <option value="max">最高（max）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ee-reasoning-reflection">自我复盘（策略复盘与心得整理）</label>
+              <select id="ee-reasoning-reflection">
+                <option value="">跟随主设置</option>
+                <option value="none">关闭（none）</option>
+                <option value="low">低（low）</option>
+                <option value="medium">中（medium）</option>
+                <option value="high">高（high）</option>
+                <option value="max">最高（max）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ee-reasoning-distill">记忆提炼（游玩会话长期记忆整理）</label>
+              <select id="ee-reasoning-distill">
+                <option value="">跟随主设置</option>
+                <option value="none">关闭（none）</option>
+                <option value="low">低（low）</option>
+                <option value="medium">中（medium）</option>
+                <option value="high">高（high）</option>
+                <option value="max">最高（max）</option>
+              </select>
+            </div>
+          </div>
+          <p class="hint">若安装了支持专项后台设计的外部插件，其思考强度可在「插件 → 配置」中单独设置。</p>
+        </details>
       </div>
 
       <div class="edit-pane" data-edit-pane="persona">
         <div class="edit-tabs" role="tablist">
           <button type="button" class="edit-tab is-active" data-ee-persona="identity">身份</button>
-          <button type="button" class="edit-tab" data-ee-persona="conduct">行为准则</button>
+          <button type="button" class="edit-tab" data-ee-persona="conduct">安全准则</button>
           <button type="button" class="edit-tab" data-ee-persona="speechStyle">说话风格</button>
           <button type="button" class="edit-tab" data-ee-persona="relationships">关系</button>
         </div>
@@ -745,6 +1011,46 @@
       </p>
       <div class="hint trash-status" id="entity-trash-status" role="status"></div>
       <ul class="trash-list" id="entity-trash-list"></ul>
+    </div>
+  </div>
+  </div>
+
+  <div class="modal-mask" id="group-modal-mask">
+  <div class="modal" id="group-modal" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="modal-head">
+      <h3 class="modal-title" id="gm-title">新建群聊</h3>
+      <button type="button" class="icon-btn" id="gm-close" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span>群名称</span>
+        <input type="text" id="gm-name" maxlength="64" placeholder="例如：摸鱼互怼小群" />
+      </label>
+      <div class="field">
+        <span>选择成员</span>
+        <div class="gm-members" id="gm-members"></div>
+      </div>
+      <div class="field">
+        <span>单轮最大连续互怼轮数（1–100，或勾选无上限）</span>
+        <div class="gm-turns-row">
+          <input type="number" id="gm-max-turns" min="1" max="100" value="8" />
+          <label class="gd-check">
+            <input type="checkbox" id="gm-unlimited" />
+            <span>无上限</span>
+          </label>
+        </div>
+      </div>
+      <label class="gd-check">
+        <input type="checkbox" id="gm-mute-playing" checked />
+        <span>在游戏中时默认免打扰（仅 @ 她才回应）</span>
+      </label>
+      <p class="hint err" id="gm-error" role="status"></p>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" id="gm-cancel">取消</button>
+      <button type="button" class="btn primary" id="gm-submit">保存</button>
     </div>
   </div>
   </div>

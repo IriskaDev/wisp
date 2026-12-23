@@ -66,7 +66,7 @@ try {
 
   eq('V10 · owner 库在 worker 内被访问（threadId > 0）', inspect.threadId > 0, true);
   eq('V10 · threadId 与 worker 一致', inspect.threadId, info?.threadId);
-  eq('V10 · user_version = 4', inspect.userVersion, 4);
+  eq('V10 · user_version = 5', inspect.userVersion, 5);
   eq('V10 · owner_meta 匹配实体 UUID', inspect.ownerInDb, a.id);
   check('V10 · DB 路径在实体目录内', inspect.dbPath.includes(a.id) && inspect.dbPath.endsWith('memory.db'));
 

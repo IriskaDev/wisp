@@ -341,7 +341,7 @@ console.log('\n=== 6. Context 策略默认值、存量 8192 迁移与上限钳�
       persona: {
         identity: await readFile(join(aronaDir, 'IDENTITY.md'), 'utf8'),
         speechStyle: await readFile(join(aronaDir, 'SPEECH_STYLE.md'), 'utf8'),
-        conduct: await readFile(join(aronaDir, 'CONDUCT.md'), 'utf8'),
+        conduct: await readFile(join(aronaDir, 'SAFETY.md'), 'utf8'),
         relationships: await readFile(join(aronaDir, 'RELATIONSHIPS.md'), 'utf8'),
       },
     });

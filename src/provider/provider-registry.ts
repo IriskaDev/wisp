@@ -35,7 +35,12 @@ import {
   type ResolvedLlmRetryPolicy,
 } from '@wisp/plugin-api';
 
-import { AbortError, GatewayTemporaryError } from './index.js';
+import {
+  AbortError,
+  downgradeImagesForTextOnlyModel,
+  GatewayTemporaryError,
+  isExplicitlyTextOnlyModel,
+} from './index.js';
 import type { Gateway, GatewayRequest, GatewayResult } from './index.js';
 
 /**
@@ -437,13 +442,18 @@ export class LlmProviderRegistry {
     let attempt = 0;
     let lastReasoning: string | null = null;
 
+    const cachedModel = entry.modelsCache?.models.find((m) => m.id === request.modelId);
+    const effectiveRequest = isExplicitlyTextOnlyModel(cachedModel?.inputModalities)
+      ? { ...request, messages: downgradeImagesForTextOnlyModel(request.messages) }
+      : request;
+
     for (;;) {
       attempt += 1;
-      this.#assertCallable(request);
+      this.#assertCallable(effectiveRequest);
 
       let result: AdapterResult;
       try {
-        result = await entry.adapter.complete(request);
+        result = await entry.adapter.complete(effectiveRequest);
       } catch (err: unknown) {
         if (err instanceof AbortError || request.signal.aborted) throw new AbortError();
         const normalized = this.#normalizeAdapterError(err, request);
@@ -577,6 +587,9 @@ class LlmProviderGateway implements Gateway {
       stopReason: result.stopReason,
       usage: result.usage,
       ...(result.reasoning === undefined ? {} : { reasoning: result.reasoning }),
+      ...(result.reasoningSignature === undefined
+        ? {}
+        : { reasoningSignature: result.reasoningSignature }),
     };
   }
 }

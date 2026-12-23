@@ -10,29 +10,51 @@
  *   - 不做实例探测/附着；只清理自己 fork 的 child
  */
 
-import { app, BrowserWindow, ipcMain, Menu, nativeTheme, session, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, shell, type IpcMainInvokeEvent } from 'electron';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import {
+  AVATAR_MAX_PNG_BYTES,
+  AVATAR_MAX_SOURCE_BYTES,
+  deleteStoredAvatar,
+  listStoredAvatars,
+  saveStoredAvatar,
+} from './avatar-store.js';
+import {
+  deleteEntityTraceImages,
+  isValidTraceImageId,
+  readTraceImage,
+} from '../telemetry/trace-image-store.js';
 
 import { KernelClient, KernelClientError, type KernelClientStatus, type KernelLifecycle, type KernelStartFailure } from '../launcher/kernel-client.js';
 import {
   MAX_CONTEXT_WINDOW_TOKENS,
   MAX_OUTPUT_TOKENS_LIMIT,
+  REASONING_EFFORT_PARAM_KEYS,
   REASONING_EFFORT_VALUES,
 } from '../entity/schema.js';
 import { PROTOCOL_ID_RE, PROTOCOL_ID_RE as PROVIDER_ID_SLUG_RE } from '../provider-config/schema.js';
-import { IPC, type DesktopSnapshot, type DesktopThemeMode, type MemoryOverviewView, type PlayPluginView, type UiError, type UiResult } from './dto.js';
+import { IPC, type ChatTraceImageView, type DesktopSnapshot, type DesktopThemeMode, type EntityAvatarPickView, type EntityAvatarSetView, type GroupEventView, type LiveTraceEventView, type MemoryOverviewView, type MindWindowOpenView, type MindWindowPinView, type PlayPluginView, type UiError, type UiResult } from './dto.js';
 import {
   ProjectionError,
   buildPlayStatus,
+  projectCompanionAutonomy,
   projectDesktopKernel,
   projectEntityCreate,
   projectEntityUpdate,
   projectEntityDetail,
+  projectChatTracesRecent,
   projectChatTurns,
+  projectGroupEvent,
+  projectGroupList,
+  projectGroupMessage,
+  projectGroupMessages,
+  projectGroupRoom,
+  projectLiveTraceEvent,
   projectUserSend,
   extractPlayPluginEntries,
   projectEntityMarkDeleting,
@@ -119,6 +141,9 @@ const NODE_EXEC = (() => {
 // ---------------------------------------------------------------------------
 
 let mainWindow: BrowserWindow | null = null;
+let mindWindow: BrowserWindow | null = null;
+let mindWindowPinned = false;
+let currentTitlebarTheme: DesktopThemeMode = initialTitlebarTheme();
 let kernel: KernelClient | null = null;
 let lastLifecycle: KernelLifecycle = 'starting';
 let lastStartError: KernelStartFailure | null = null;
@@ -250,9 +275,25 @@ function snapshot(): DesktopSnapshot {
 }
 
 function pushState(): void {
-  const window = mainWindow;
-  if (window === null || window.isDestroyed()) return;
-  window.webContents.send(IPC.desktopStateEvent, snapshot());
+  const snap = snapshot();
+  for (const window of [mainWindow, mindWindow]) {
+    if (window === null || window.isDestroyed()) continue;
+    window.webContents.send(IPC.desktopStateEvent, snap);
+  }
+}
+
+function pushTraceEvent(event: LiveTraceEventView): void {
+  for (const window of [mainWindow, mindWindow]) {
+    if (window === null || window.isDestroyed()) continue;
+    window.webContents.send(IPC.chatTraceEvent, event);
+  }
+}
+
+function pushGroupEvent(event: GroupEventView): void {
+  for (const window of [mainWindow, mindWindow]) {
+    if (window === null || window.isDestroyed()) continue;
+    window.webContents.send(IPC.groupEvent, event);
+  }
 }
 
 /** 2 秒一次、单次在途、不累积（design §11.3）。 */
@@ -357,6 +398,19 @@ async function startKernel(): Promise<void> {
     stripEnv: ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'ELECTRON_OVERRIDE_DIST_PATH'],
   });
   kernel = client;
+  client.onNotification((method, params) => {
+    try {
+      if (method === 'trace.event') {
+        const projected = projectLiveTraceEvent(params);
+        pushTraceEvent(projected);
+      } else if (method === 'group.event') {
+        const projected = projectGroupEvent(params, 'group.event');
+        pushGroupEvent(projected);
+      }
+    } catch {
+      /* 畸形通知静默丢弃，绝不把未投影数据发往渲染进程 */
+    }
+  });
   client.onLifecycle((state, status: KernelClientStatus) => {
     lastLifecycle = state;
     if (state === 'ready') {
@@ -403,23 +457,30 @@ function trustedUrl(): string {
   return pathToFileURL(htmlPath()).toString();
 }
 
+function isTrustedUrl(url: string): boolean {
+  const expected = trustedUrl();
+  return url === expected || url.startsWith(`${expected}#`);
+}
+
 function assertTrustedSender(event: IpcMainInvokeEvent): void {
-  const window = mainWindow;
-  if (window === null || window.isDestroyed()) {
+  const candidates: BrowserWindow[] = [];
+  if (mainWindow !== null && !mainWindow.isDestroyed()) candidates.push(mainWindow);
+  if (mindWindow !== null && !mindWindow.isDestroyed()) candidates.push(mindWindow);
+  if (candidates.length === 0) {
     throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', '没有可用窗口', {});
   }
-  if (event.sender !== window.webContents) {
+  const matched = candidates.find((win) => event.sender === win.webContents);
+  if (matched === undefined) {
     throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'IPC 来源不是本窗口', {});
   }
   const frame = event.senderFrame;
   if (frame === null || frame === undefined) {
     throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'IPC 缺少 senderFrame', {});
   }
-  if (frame !== window.webContents.mainFrame) {
+  if (frame !== matched.webContents.mainFrame) {
     throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'IPC 来自子 frame', {});
   }
-  const expected = trustedUrl();
-  if (frame.url !== expected) {
+  if (!isTrustedUrl(frame.url)) {
     throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'IPC 来源 URL 不可信', {});
   }
 }
@@ -743,9 +804,8 @@ function applySecurityHardening(): void {
   app.on('web-contents-created', (_event, contents) => {
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
     contents.on('will-navigate', (event) => {
-      // 只允许加载自己的本地 HTML
-      const allowed = pathToFileURL(htmlPath()).toString();
-      if (event.url !== allowed) event.preventDefault();
+      // 只允许加载自己的本地 HTML（含同源 hash 模式如 #mind-popout）
+      if (!isTrustedUrl(event.url)) event.preventDefault();
     });
     contents.on('will-attach-webview', (event) => {
       event.preventDefault();
@@ -834,6 +894,9 @@ function createWindow(): void {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    if (mindWindow !== null && !mindWindow.isDestroyed()) {
+      mindWindow.close();
+    }
   });
 
   // 冒烟钩子（只在 WISP_SMOKE=1 时生效）：窗口加载完成后在渲染进程里跑探测，
@@ -845,6 +908,76 @@ function createWindow(): void {
   }
 
   void mainWindow.loadFile(htmlPath());
+}
+
+/** 打开或聚焦独立思绪监视小窗（复用同源 index.html 的 `#mind-popout` 精简模式）。 */
+function openMindPopoutWindow(entityId: string | null): MindWindowOpenView {
+  if (mindWindow !== null && !mindWindow.isDestroyed()) {
+    if (mindWindow.isMinimized()) mindWindow.restore();
+    mindWindow.show();
+    mindWindow.focus();
+    if (entityId !== null) {
+      mindWindow.webContents.send(IPC.chatTraceEvent, {
+        type: 'focus-entity',
+        entityId,
+      } satisfies LiveTraceEventView);
+    }
+    return { opened: true, entityId, pinned: mindWindowPinned };
+  }
+
+  const isMac = process.platform === 'darwin';
+  const isWindows = process.platform === 'win32';
+  const theme = TITLEBAR_THEME[currentTitlebarTheme];
+
+  const win = new BrowserWindow({
+    width: 440,
+    height: 680,
+    minWidth: 340,
+    minHeight: 400,
+    show: true,
+    alwaysOnTop: mindWindowPinned,
+    title: 'wisp · 思绪监视',
+    backgroundColor: theme.backgroundColor,
+    ...(isMac ? {} : { autoHideMenuBar: true }),
+    ...(isMac
+      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 14, y: 10 } }
+      : { titleBarStyle: 'hidden' as const }),
+    ...(isWindows
+      ? {
+          titleBarOverlay: {
+            color: theme.overlayColor,
+            symbolColor: theme.symbolColor,
+            height: TITLEBAR_HEIGHT,
+          },
+        }
+      : {}),
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      experimentalFeatures: false,
+      webviewTag: false,
+      preload: preloadPath(),
+    },
+  });
+
+  if (!isMac) {
+    win.removeMenu();
+  }
+
+  win.on('closed', () => {
+    if (mindWindow === win) {
+      mindWindow = null;
+    }
+  });
+
+  mindWindow = win;
+  const hash =
+    entityId !== null ? `mind-popout:${encodeURIComponent(entityId)}` : 'mind-popout';
+  void win.loadFile(htmlPath(), { hash });
+  return { opened: true, entityId, pinned: mindWindowPinned };
 }
 
 /**
@@ -3648,7 +3781,7 @@ async function runSmokeProbe(): Promise<void> {
         const dir = join(REPO_ROOT, 'examples', 'personas', 'arona');
         const persona = {
           identity: await readFile(join(dir, 'IDENTITY.md'), 'utf8'),
-          conduct: await readFile(join(dir, 'CONDUCT.md'), 'utf8'),
+          conduct: await readFile(join(dir, 'SAFETY.md'), 'utf8'),
           speechStyle: await readFile(join(dir, 'SPEECH_STYLE.md'), 'utf8'),
           relationships: await readFile(join(dir, 'RELATIONSHIPS.md'), 'utf8'),
         };
@@ -4336,7 +4469,108 @@ function registerIpc(): void {
     const raw = requireObject(payload);
     const entityId = requireEntityId(raw['entityId']);
     const result = await rpc('entity.purge', { entityId });
+    await deleteStoredAvatar(DATA_DIR, entityId).catch(() => undefined);
+    await deleteEntityTraceImages(DATA_DIR, entityId).catch(() => undefined);
     return ok(projectEntityPurge(result));
+  });
+
+  // ---- 伙伴自定义头像（仅在主进程读写 <dataDir>/desktop-avatars/<entityId>.png）----
+  const normalizeAvatarBufferToPng = (rawBuffer: Buffer): Uint8Array => {
+    const decoded = nativeImage.createFromBuffer(rawBuffer);
+    if (decoded.isEmpty()) {
+      throw new KernelClientError(
+        'AVATAR_INVALID_IMAGE',
+        '无法识别该图片，请选择有效的 PNG / JPG / WebP 图片',
+        {},
+      );
+    }
+    const { width, height } = decoded.getSize();
+    if (width <= 0 || height <= 0) {
+      throw new KernelClientError('AVATAR_INVALID_IMAGE', '图片尺寸无效', {});
+    }
+    const side = Math.min(width, height);
+    const square =
+      width === height
+        ? decoded
+        : decoded.crop({
+            x: Math.floor((width - side) / 2),
+            y: Math.floor((height - side) / 2),
+            width: side,
+            height: side,
+          });
+    // 优先 256×256（Retina 清晰），若高噪点图 PNG 超过 512 KB 则自动降档到 192 / 128
+    const targetSizes = side > 256 ? [256, 192, 128] : [side, 192, 128];
+    for (const dim of targetSizes) {
+      const scaled =
+        dim < square.getSize().width
+          ? square.resize({ width: dim, height: dim, quality: 'better' })
+          : square;
+      const png = scaled.toPNG();
+      if (png.byteLength > 0 && png.byteLength <= AVATAR_MAX_PNG_BYTES) {
+        return new Uint8Array(png.buffer, png.byteOffset, png.byteLength).slice();
+      }
+    }
+    throw new KernelClientError('AVATAR_TOO_LARGE', '图片压缩后仍超过 512 KB，请换一张尺寸更小的图片', {});
+  };
+
+  handle(IPC.entityAvatarList, async () => {
+    const avatars = await listStoredAvatars(DATA_DIR);
+    return ok({ avatars });
+  });
+
+  handle<EntityAvatarPickView>(IPC.entityAvatarPick, async (_event, payload) => {
+    const raw = payload === undefined || payload === null ? {} : requireObject(payload);
+    const entityId = raw['entityId'] !== undefined ? requireEntityId(raw['entityId']) : null;
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: '选择伙伴头像',
+      properties: ['openFile'],
+      filters: [{ name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+    };
+    const picked =
+      mainWindow !== null && !mainWindow.isDestroyed()
+        ? await dialog.showOpenDialog(mainWindow, dialogOpts)
+        : await dialog.showOpenDialog(dialogOpts);
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return ok({ cancelled: true, bytes: null });
+    }
+    const filePath = picked.filePaths[0];
+    if (filePath === undefined || filePath === '') {
+      return ok({ cancelled: true, bytes: null });
+    }
+    const info = await stat(filePath).catch(() => null);
+    if (info === null || !info.isFile()) {
+      throw new KernelClientError('AVATAR_INVALID_IMAGE', '无法读取所选文件', {});
+    }
+    if (info.size <= 0 || info.size > AVATAR_MAX_SOURCE_BYTES) {
+      throw new KernelClientError('AVATAR_TOO_LARGE', '图片文件超过 10 MB 上限，请换一张小一点的图片', {});
+    }
+    const rawBuf = await readFile(filePath);
+    const pngBytes = normalizeAvatarBufferToPng(rawBuf);
+    if (entityId !== null) {
+      const saved = await saveStoredAvatar(DATA_DIR, entityId, pngBytes);
+      return ok({ cancelled: false, bytes: saved });
+    }
+    return ok({ cancelled: false, bytes: pngBytes });
+  });
+
+  handle<EntityAvatarSetView>(IPC.entityAvatarSet, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const rawBytes = raw['bytes'];
+    if (rawBytes === null) {
+      await deleteStoredAvatar(DATA_DIR, entityId);
+      return ok({ entityId, hasAvatar: false, bytes: null });
+    }
+    if (!ArrayBuffer.isView(rawBytes)) {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'bytes 必须是 Uint8Array 或 null', {});
+    }
+    if (rawBytes.byteLength === 0 || rawBytes.byteLength > AVATAR_MAX_PNG_BYTES) {
+      throw new KernelClientError('AVATAR_TOO_LARGE', '头像数据体积非法或超过 512 KB 上限', {});
+    }
+    const buf = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+    const pngBytes = normalizeAvatarBufferToPng(buf);
+    const saved = await saveStoredAvatar(DATA_DIR, entityId, pngBytes);
+    return ok({ entityId, hasAvatar: true, bytes: saved });
   });
 
   // ---- 对话 ----
@@ -4376,6 +4610,203 @@ function registerIpc(): void {
     }
     const turns = await rpc('memory.read-recent', params);
     return ok(projectChatTurns(turns, 'memory.read-recent'));
+  });
+
+  handle(IPC.chatTracesRecent, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const limitRaw = raw['limit'];
+    const params: Record<string, unknown> = { entityId };
+    if (limitRaw !== undefined && limitRaw !== null) {
+      if (typeof limitRaw !== 'number' || !Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'limit 必须是 1–100 的整数', {});
+      }
+      params['limit'] = limitRaw;
+    }
+    const traces = await rpc('chat.traces.recent', params);
+    return ok(projectChatTracesRecent(traces, 'chat.traces.recent'));
+  });
+
+  handle<ChatTraceImageView>(IPC.chatTraceImage, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const imageIdRaw = raw['imageId'];
+    if (typeof imageIdRaw !== 'string' || !isValidTraceImageId(imageIdRaw.trim())) {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'imageId 非法', {});
+    }
+    const imageId = imageIdRaw.trim();
+    const loaded = await readTraceImage(DATA_DIR, entityId, imageId);
+    if (loaded === null) {
+      return ok({ entityId, imageId, found: false, mimeType: null, bytes: null });
+    }
+    return ok({
+      entityId,
+      imageId,
+      found: true,
+      mimeType: loaded.mimeType,
+      bytes: loaded.bytes,
+    });
+  });
+
+  // ---- 群聊 & 伙伴自主活动总开关 ----
+  handle(IPC.groupList, async () => {
+    const res = await rpc('group.list', {});
+    return ok(projectGroupList(res, 'group.list'));
+  });
+
+  handle(IPC.groupCreate, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const name = requireNonEmptyString(raw['name'], 'name', 64);
+    const memberIdsRaw = raw['memberIds'];
+    if (!Array.isArray(memberIdsRaw) || memberIdsRaw.length < 1 || memberIdsRaw.length > 16) {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'memberIds 需为 1–16 个伙伴 ID', {});
+    }
+    const memberIds = memberIdsRaw.map((id) => requireEntityId(id));
+    const params: Record<string, unknown> = { name, memberIds };
+    if (raw['maxConsecutiveTurns'] !== undefined) {
+      const v = raw['maxConsecutiveTurns'];
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 100) {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'maxConsecutiveTurns 需为 0（无上限）或 1–100 的整数', {});
+      }
+      params['maxConsecutiveTurns'] = v;
+    }
+    if (raw['muteWhenPlaying'] !== undefined) {
+      if (typeof raw['muteWhenPlaying'] !== 'boolean') {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'muteWhenPlaying 需为布尔值', {});
+      }
+      params['muteWhenPlaying'] = raw['muteWhenPlaying'];
+    }
+    const res = (await rpc('group.create', params)) as Record<string, unknown>;
+    return ok({ room: projectGroupRoom(res['room'], 'group.create.room') });
+  });
+
+  handle(IPC.groupUpdate, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const groupId = requireEntityId(raw['groupId']);
+    const params: Record<string, unknown> = { groupId };
+    if (raw['name'] !== undefined) {
+      params['name'] = requireNonEmptyString(raw['name'], 'name', 64);
+    }
+    if (raw['memberIds'] !== undefined) {
+      const memberIdsRaw = raw['memberIds'];
+      if (!Array.isArray(memberIdsRaw) || memberIdsRaw.length < 1 || memberIdsRaw.length > 16) {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'memberIds 需为 1–16 个伙伴 ID', {});
+      }
+      params['memberIds'] = memberIdsRaw.map((id) => requireEntityId(id));
+    }
+    if (raw['maxConsecutiveTurns'] !== undefined) {
+      const v = raw['maxConsecutiveTurns'];
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 100) {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'maxConsecutiveTurns 需为 0（无上限）或 1–100 的整数', {});
+      }
+      params['maxConsecutiveTurns'] = v;
+    }
+    if (raw['muteWhenPlaying'] !== undefined) {
+      if (typeof raw['muteWhenPlaying'] !== 'boolean') {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'muteWhenPlaying 需为布尔值', {});
+      }
+      params['muteWhenPlaying'] = raw['muteWhenPlaying'];
+    }
+    const res = (await rpc('group.update', params)) as Record<string, unknown>;
+    return ok({ room: projectGroupRoom(res['room'], 'group.update.room') });
+  });
+
+  handle(IPC.groupDelete, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const groupId = requireEntityId(raw['groupId']);
+    const res = (await rpc('group.delete', { groupId })) as Record<string, unknown>;
+    return ok({ groupId, deleted: res['deleted'] === true });
+  });
+
+  handle(IPC.groupMessages, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const groupId = requireEntityId(raw['groupId']);
+    const params: Record<string, unknown> = { groupId };
+    if (raw['limit'] !== undefined && raw['limit'] !== null) {
+      const v = raw['limit'];
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 200) {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'limit 需为 1–200 的整数', {});
+      }
+      params['limit'] = v;
+    }
+    const res = await rpc('group.messages', params);
+    return ok(projectGroupMessages(res, 'group.messages'));
+  });
+
+  handle(IPC.groupSay, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const groupId = requireEntityId(raw['groupId']);
+    const text = raw['text'];
+    if (typeof text !== 'string' || text.trim() === '') {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', '群消息不能为空', {});
+    }
+    const res = (await rpc('group.post', { groupId, text })) as Record<string, unknown>;
+    return ok({
+      groupId,
+      message: projectGroupMessage(res['message'], 'group.post.message'),
+    });
+  });
+
+  handle(IPC.groupNudge, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const groupId = requireEntityId(raw['groupId']);
+    const params: Record<string, unknown> = { groupId };
+    if (raw['hint'] !== undefined && raw['hint'] !== null) {
+      params['hint'] = requireString(raw['hint'], 'hint', 256);
+    }
+    const res = (await rpc('group.nudge', params)) as Record<string, unknown>;
+    return ok({ groupId, started: res['started'] === true });
+  });
+
+  handle(IPC.autonomyGet, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const res = await rpc('autonomy.get', { entityId });
+    return ok(projectCompanionAutonomy(res, 'autonomy.get'));
+  });
+
+  handle(IPC.autonomySet, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const params: Record<string, unknown> = { entityId };
+    for (const boolKey of ['enabled', 'allowGroupChat', 'allowDirectMessage', 'allowJoinGame'] as const) {
+      if (raw[boolKey] !== undefined) {
+        if (typeof raw[boolKey] !== 'boolean') {
+          throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', `${boolKey} 需为布尔值`, {});
+        }
+        params[boolKey] = raw[boolKey];
+      }
+    }
+    if (raw['intervalMinutes'] !== undefined) {
+      const v = raw['intervalMinutes'];
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 3 || v > 240) {
+        throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'intervalMinutes 需为 3–240 的整数', {});
+      }
+      params['intervalMinutes'] = v;
+    }
+    for (const hourKey of ['quietHoursStart', 'quietHoursEnd'] as const) {
+      if (raw[hourKey] !== undefined) {
+        const v = raw[hourKey];
+        if (v !== null && (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 23)) {
+          throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', `${hourKey} 需为 null 或 0–23`, {});
+        }
+        params[hourKey] = v;
+      }
+    }
+    const res = await rpc('autonomy.set', params);
+    return ok(projectCompanionAutonomy(res, 'autonomy.set'));
+  });
+
+  handle(IPC.autonomyTrigger, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const res = (await rpc('autonomy.trigger', { entityId })) as Record<string, unknown>;
+    return ok({
+      entityId,
+      triggered: res['triggered'] === true,
+      ...(typeof res['status'] === 'string' ? { status: res['status'] } : {}),
+      ...(typeof res['reason'] === 'string' ? { reason: res['reason'] } : {}),
+    });
   });
 
   // ---- 玩法控制（T9）----
@@ -4473,6 +4904,52 @@ function registerIpc(): void {
 
     const games = buildPlayStatus({ saves: inspected }, presenceRaw, entityId);
     return ok(projectEntityPlayStatus({ entityId, games: games as unknown[] }));
+  });
+
+  handle(IPC.playJoin, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const entityId = requireEntityId(raw['entityId']);
+    const pluginIdRaw = raw['pluginId'];
+    if (
+      pluginIdRaw !== undefined &&
+      pluginIdRaw !== null &&
+      (typeof pluginIdRaw !== 'string' || pluginIdRaw.length === 0 || [...pluginIdRaw].length > 128)
+    ) {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'pluginId 必须是 1..128 字符串或省略', {});
+    }
+    const resRaw = (await rpc('play.join', {
+      entityId,
+      useKnownWorld: true,
+      ...(typeof pluginIdRaw === 'string' ? { pluginId: pluginIdRaw } : {}),
+    })) as unknown;
+    const res =
+      resRaw !== null && typeof resRaw === 'object' ? (resRaw as Record<string, unknown>) : {};
+    if (res['ok'] !== true) {
+      const reason = typeof res['reason'] === 'string' ? res['reason'] : 'join-failed';
+      const detail = typeof res['detail'] === 'string' && res['detail'].trim() !== '' ? res['detail'].trim() : '';
+      const friendly =
+        reason === 'no-known-world'
+          ? '还没有可进入的世界，请先在「世界」页面填写服务器地址并点击「告诉实体我在这里」'
+          : reason === 'already-in-world'
+            ? '这位伙伴已经在世界里了'
+            : reason === 'username-required'
+              ? '这位伙伴还没有可用的游戏内角色名，可以在对话里让它自己起名进服'
+              : reason === 'identity-missing'
+                ? '这位伙伴缺少该游戏的身份配置，请先配置或在对话中引导加入'
+                : reason === 'plugin-not-active' || reason === 'not-joinable' || reason === 'plugin-not-joinable'
+                  ? '对应的游玩插件未启用或未就绪'
+                  : reason === 'entity-deleting'
+                    ? '归档中的伙伴不能进入世界'
+                    : detail !== ''
+                      ? detail
+                      : `进入世界失败（${reason}）`;
+      throw new KernelClientError('PLAY_JOIN_FAILED', friendly, { reason });
+    }
+    return ok({
+      ok: true,
+      pluginId: typeof res['pluginId'] === 'string' ? res['pluginId'] : null,
+      worldLabel: typeof res['worldLabel'] === 'string' ? res['worldLabel'] : null,
+    });
   });
 
   handle(IPC.playLeave, async (_event, payload) => {
@@ -4664,9 +5141,10 @@ function registerIpc(): void {
   handle(IPC.desktopSetTitlebarTheme, async (_event, payload) => {
     const raw = requireObject(payload);
     const theme = requireThemeMode(raw['theme']);
+    currentTitlebarTheme = theme;
     const cfg = TITLEBAR_THEME[theme];
-    const window = mainWindow;
-    if (window !== null && !window.isDestroyed()) {
+    for (const window of [mainWindow, mindWindow]) {
+      if (window === null || window.isDestroyed()) continue;
       window.setBackgroundColor(cfg.backgroundColor);
       // 离屏/无窗口控制区的环境下 `setTitleBarOverlay` 可能不存在或不支持，
       // 兜底吞掉：顶栏主题是装饰性增强，不该把 IPC 变成失败。
@@ -4683,6 +5161,28 @@ function registerIpc(): void {
       }
     }
     return ok({ theme });
+  });
+
+  handle<MindWindowOpenView>(IPC.desktopOpenMindWindow, async (_event, payload) => {
+    const raw = payload === undefined || payload === null ? {} : requireObject(payload);
+    const entityIdRaw = raw['entityId'];
+    const entityId =
+      entityIdRaw === undefined || entityIdRaw === null || entityIdRaw === ''
+        ? null
+        : requireEntityId(entityIdRaw);
+    return ok(openMindPopoutWindow(entityId));
+  });
+
+  handle<MindWindowPinView>(IPC.desktopSetWindowPin, async (_event, payload) => {
+    const raw = requireObject(payload);
+    if (typeof raw['pinned'] !== 'boolean') {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'pinned 必须是布尔值', {});
+    }
+    mindWindowPinned = raw['pinned'];
+    if (mindWindow !== null && !mindWindow.isDestroyed()) {
+      mindWindow.setAlwaysOnTop(mindWindowPinned, 'floating');
+    }
+    return ok({ pinned: mindWindowPinned });
   });
 
   handle(IPC.kernelHalt, async (_event, payload) => {
@@ -4846,7 +5346,7 @@ function sanitizeEntityModelInput(value: unknown): Record<string, unknown> {
       'maxOutputTokens',
       'contextWindowTokens',
       'timeoutMs',
-      'reasoningEffort',
+      ...REASONING_EFFORT_PARAM_KEYS,
     ]);
     const cleanedParams: Record<string, unknown> = {};
     for (const key of Object.keys(paramsRaw)) {
@@ -4912,16 +5412,18 @@ function sanitizeEntityModelInput(value: unknown): Record<string, unknown> {
       }
       cleanedParams['timeoutMs'] = v;
     }
-    if (paramsRaw['reasoningEffort'] !== undefined) {
-      const v = paramsRaw['reasoningEffort'];
-      if (
-        v !== null &&
-        (typeof v !== 'string' ||
-          !(REASONING_EFFORT_VALUES as readonly string[]).includes(v))
-      ) {
-        failParam('model.params.reasoningEffort 必须为 null 或 none/low/medium/high/max');
+    for (const effortKey of REASONING_EFFORT_PARAM_KEYS) {
+      if (paramsRaw[effortKey] !== undefined) {
+        const v = paramsRaw[effortKey];
+        if (
+          v !== null &&
+          (typeof v !== 'string' ||
+            !(REASONING_EFFORT_VALUES as readonly string[]).includes(v))
+        ) {
+          failParam(`model.params.${effortKey} 必须为 null 或 none/low/medium/high/max`);
+        }
+        cleanedParams[effortKey] = v;
       }
-      cleanedParams['reasoningEffort'] = v;
     }
     // 两个键都显式给了**数字**才校验大小关系；只给一个、或任一为 `null`
     // （自动窗口 / 不指定输出）时由内核在合并并解析出有效窗口后校验

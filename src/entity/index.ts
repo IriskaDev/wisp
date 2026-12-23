@@ -508,10 +508,10 @@ export class EntityManager {
       createdWindow,
     );
 
-    // 创建前先做人格内容校验（空 IDENTITY / CONDUCT、缺追问句都拒绝）
+    // 创建前先做人格内容校验（空 IDENTITY / SAFETY、缺追问句都拒绝）
     const personaInput = {
       'IDENTITY.md': expanded.persona.identity,
-      'CONDUCT.md': expanded.persona.conduct,
+      'SAFETY.md': expanded.persona.conduct,
       'SPEECH_STYLE.md': expanded.persona.speechStyle,
       'RELATIONSHIPS.md': expanded.persona.relationships,
     } as const;
@@ -800,7 +800,7 @@ export class EntityManager {
             mergedFiles['IDENTITY.md'] = patch.persona.identity;
           }
           if (patch.persona.conduct !== undefined) {
-            mergedFiles['CONDUCT.md'] = patch.persona.conduct;
+            mergedFiles['SAFETY.md'] = patch.persona.conduct;
           }
           if (patch.persona.speechStyle !== undefined) {
             mergedFiles['SPEECH_STYLE.md'] = patch.persona.speechStyle;

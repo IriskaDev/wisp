@@ -85,7 +85,7 @@ async function waitUntil(predicate, timeoutMs = 5000, label = 'condition') {
 function makePersona(name) {
   const files = {
     'IDENTITY.md': `我是${name}，运行在 wisp 微内核里的测试伙伴。`,
-    'CONDUCT.md': '如实表达，不编造记忆，遵守安全边界。',
+    'SAFETY.md': '如实表达，不编造记忆，遵守安全边界。',
     'SPEECH_STYLE.md': '简洁自然。',
     'RELATIONSHIPS.md': '用户是长期相伴的朋友。',
   };
@@ -94,7 +94,7 @@ function makePersona(name) {
     fingerprint: `sha256:${'a'.repeat(64)}`,
     bytes: {
       'IDENTITY.md': Buffer.byteLength(files['IDENTITY.md'], 'utf8'),
-      'CONDUCT.md': Buffer.byteLength(files['CONDUCT.md'], 'utf8'),
+      'SAFETY.md': Buffer.byteLength(files['SAFETY.md'], 'utf8'),
       'SPEECH_STYLE.md': Buffer.byteLength(files['SPEECH_STYLE.md'], 'utf8'),
       'RELATIONSHIPS.md': Buffer.byteLength(files['RELATIONSHIPS.md'], 'utf8'),
     },
@@ -3109,6 +3109,67 @@ await runCase('step/pre-llm can dynamically override reasoningEffort per step an
       'step 1 clamps none -> low when step 0 already emitted reasoning_content',
     );
     assert.equal(h.stub.requests[2].reasoningEffort, 'high', 'step 2 uses step/pre-llm override high');
+  } finally {
+    await h.destroy();
+  }
+});
+
+console.log('\n=== 17. Intra-turn repeat-tool-call reminder & reasoningSignature preservation ===');
+
+await runCase('repeated identical read tool call appends reminder without mutating prior messages', async () => {
+  const h = await createHarness();
+  try {
+    const { scope } = await h.attachEntity('重复提醒校验');
+
+    scope.ctx.tools.register(
+      defineTool({
+        name: 'probe_repeat_read',
+        description: 'Probe repeat read tool',
+        mode: 'read',
+        parameters: {
+          type: 'object',
+          properties: { q: { type: 'string' } },
+          required: ['q'],
+        },
+        async execute(args) {
+          return { seen: args.q };
+        },
+      }),
+    );
+
+    h.stub.setScript([
+      {
+        text: '',
+        toolCalls: [{ callId: 'rp-1', name: 'probe_repeat_read', arguments: { q: 'same' } }],
+        stopReason: 'tool_use',
+      },
+      {
+        text: '',
+        toolCalls: [{ callId: 'rp-2', name: 'probe_repeat_read', arguments: { q: 'same' } }],
+        stopReason: 'tool_use',
+      },
+      uiSayStep('rp-ui', '收到提醒并结束。'),
+    ]);
+
+    const out = await scope.enqueueTrigger({
+      sourceKind: 'ui-user',
+      content: '测试重复工具提醒',
+    });
+    assert.equal(out.status, 'responded');
+    assert.equal(h.stub.requests.length, 3);
+
+    const step0 = h.stub.requests[0].messages;
+    const step2 = h.stub.requests[2].messages;
+    assert.equal(
+      step2.some((m) => typeof m.content === 'string' && m.content.includes('本回合已重复调用相同参数的工具') && m.content.includes('probe_repeat_read')),
+      true,
+      '第 2 次重复只读调用后应追加防循环提醒',
+    );
+    assert.equal(
+      JSON.stringify(step2.slice(0, step0.length)),
+      JSON.stringify(step0),
+      '追加提醒不得修改前序消息，保持 KV-Cache 前缀完整',
+    );
   } finally {
     await h.destroy();
   }

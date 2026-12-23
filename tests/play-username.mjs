@@ -1191,12 +1191,12 @@ await check('A-3 / C-3 Cordis 全链路：空字符串不忽略、33字符过L1�
       persona: {
         files: {
           'IDENTITY.md': 'Arona',
-          'CONDUCT.md': 'Honest',
+          'SAFETY.md': 'Honest',
           'SPEECH_STYLE.md': 'Concise',
           'RELATIONSHIPS.md': 'Sensei',
         },
         fingerprint: 'fp-arona',
-        bytes: { 'IDENTITY.md': 5, 'CONDUCT.md': 6, 'SPEECH_STYLE.md': 7, 'RELATIONSHIPS.md': 6 },
+        bytes: { 'IDENTITY.md': 5, 'SAFETY.md': 6, 'SPEECH_STYLE.md': 7, 'RELATIONSHIPS.md': 6 },
       },
       config: {
         schemaVersion: 1,

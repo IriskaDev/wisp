@@ -140,14 +140,14 @@ function makeEntityParams(entityId) {
     persona: {
       files: {
         'IDENTITY.md': `Identity of ${entityId}`,
-        'CONDUCT.md': 'Be clear.',
+        'SAFETY.md': 'Be clear.',
         'SPEECH_STYLE.md': 'Concise.',
         'RELATIONSHIPS.md': '',
       },
       fingerprint: `fp-${entityId}`,
       bytes: {
         'IDENTITY.md': 20,
-        'CONDUCT.md': 9,
+        'SAFETY.md': 9,
         'SPEECH_STYLE.md': 8,
         'RELATIONSHIPS.md': 0,
       },

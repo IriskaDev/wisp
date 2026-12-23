@@ -131,7 +131,7 @@ function createFakeTimerHarness(clock) {
 function makePersona(name) {
   const files = {
     'IDENTITY.md': `我是${name}，运行在 wisp 微内核里的测试伙伴。`,
-    'CONDUCT.md': '如实表达，不编造记忆，遵守安全边界。',
+    'SAFETY.md': '如实表达，不编造记忆，遵守安全边界。',
     'SPEECH_STYLE.md': '简洁自然。',
     'RELATIONSHIPS.md': '用户是长期相伴的朋友。',
   };
@@ -140,7 +140,7 @@ function makePersona(name) {
     fingerprint: `sha256:${'b'.repeat(64)}`,
     bytes: {
       'IDENTITY.md': Buffer.byteLength(files['IDENTITY.md'], 'utf8'),
-      'CONDUCT.md': Buffer.byteLength(files['CONDUCT.md'], 'utf8'),
+      'SAFETY.md': Buffer.byteLength(files['SAFETY.md'], 'utf8'),
       'SPEECH_STYLE.md': Buffer.byteLength(files['SPEECH_STYLE.md'], 'utf8'),
       'RELATIONSHIPS.md': Buffer.byteLength(files['RELATIONSHIPS.md'], 'utf8'),
     },
@@ -166,6 +166,10 @@ function makeEntityConfig(entityId, displayName, overrides = {}) {
         contextWindowTokens: 8192,
         timeoutMs: 10_000,
         ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
+        ...(overrides.reasoningEffortWorld !== undefined ? { reasoningEffortWorld: overrides.reasoningEffortWorld } : {}),
+        ...(overrides.reasoningEffortQuick !== undefined ? { reasoningEffortQuick: overrides.reasoningEffortQuick } : {}),
+        ...(overrides.reasoningEffortReflection !== undefined ? { reasoningEffortReflection: overrides.reasoningEffortReflection } : {}),
+        ...(overrides.reasoningEffortDistill !== undefined ? { reasoningEffortDistill: overrides.reasoningEffortDistill } : {}),
       },
     },
     flags: {
@@ -2208,14 +2212,14 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
 
     // 检查发给 StubGateway 的首轮请求文本：应体现性格/视角自主选择与玩家指令优先，不再是被动维持现状或硬派 KPI
     const firstReqText = h.stub.requests[0].messages.map((m) => m.content).join('\n');
-    assert.ok(firstReqText.includes('[自主巡检]'), 'trigger 应带 [自主巡检]');
-    assert.ok(firstReqText.includes('play_set_goal'), '无目标巡检应提示用 play_set_goal 立项');
+    assert.ok(firstReqText.includes('脑子'), 'trigger 应为第一人称自发念头');
+    assert.ok(firstReqText.includes('play_set_goal'), '无目标念头应提示用 play_set_goal 立项');
     assert.ok(firstReqText.includes('stay_silent'), '应引导常规推进调用 stay_silent 静默收尾');
     assert.ok(
-      firstReqText.includes('由你结合当前世界状态自行决定是否行动') &&
+      firstReqText.includes('顺着当前世界状态和自己的想法自行决定是否行动') &&
         firstReqText.includes('stay_silent') &&
         firstReqText.includes('player > self'),
-      '巡检与 guidance 应只给出客观节拍与 player > self 优先级，不做玩法说教',
+      '念头与 guidance 应只给出客观节拍与 player > self 优先级，不做玩法说教',
     );
     eq('摒弃旧版被动维持现状文案', firstReqText.includes('若维持现状且无需与用户交谈'), false);
     assert.ok(firstReqText.includes('[自主游玩节律指引]'), '应包含 play-autonomy-guidance');
@@ -2247,7 +2251,7 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
     const firstTurnStep0 = h.stub.requests[0];
     const step0Text = step0.messages.map((m) => m.content).join('\n');
     assert.ok(step0Text.includes('[当前游玩目标] 补齐基础工具与防护装备'), '应注入 play-goal 动态上下文');
-    assert.ok(step0Text.includes('当前目标：「补齐基础工具与防护装备」'), '巡检 trigger 应总结当前目标与下一步');
+    assert.ok(step0Text.includes('「补齐基础工具与防护装备」'), '自发念头 trigger 应提及当前目标与下一步');
     const countDeltas = (msgs) =>
       msgs.filter((m) => typeof m.content === 'string' && m.content.includes('[dynamic_context_delta]')).length;
     eq('多步巡检跨 20s 墙钟零额外 dynamic_context_delta', countDeltas(step1.messages), countDeltas(step0.messages));
@@ -2309,7 +2313,7 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
       await new Promise((r) => setTimeout(r, 5));
     }
     const zeroTrig = dispatchedScheduleTriggers[0];
-    assert.ok(zeroTrig.content.includes('无拆分步骤') && zeroTrig.content.includes('勿空转调用 play_update_goal'), zeroTrig.content);
+    assert.ok(zeroTrig.content.includes('无拆分步骤') && zeroTrig.content.includes('不用空转调 play_update_goal'), zeroTrig.content);
     const zeroReqText = h.stub.requests[reqIdxBeforeZero].messages.map((m) => m.content).join('\n');
     assert.ok(
       zeroReqText.includes('无拆分步骤') && zeroReqText.includes('无需空转调用 play_update_goal'),
@@ -2345,7 +2349,7 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
       await new Promise((r) => setTimeout(r, 5));
     }
     const backoffEmptyContent = dispatchedScheduleTriggers[1].content;
-    assert.ok(backoffEmptyContent.includes('主动求助静默退避中'), backoffEmptyContent);
+    assert.ok(backoffEmptyContent.includes('先别在公屏刷话'), backoffEmptyContent);
     assert.ok(backoffEmptyContent.includes('play_set_goal'), backoffEmptyContent);
     eq('backoff 无目标时不应提及 play_update_goal', backoffEmptyContent.includes('play_update_goal'), false);
 
@@ -2364,7 +2368,7 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
       await new Promise((r) => setTimeout(r, 5));
     }
     const backoffStepContent = dispatchedScheduleTriggers[2].content;
-    assert.ok(backoffStepContent.includes('进度同步使用 play_update_goal'), backoffStepContent);
+    assert.ok(backoffStepContent.includes('play_update_goal'), backoffStepContent);
 
     // 3c. backoff + 0 步目标时，[自主巡检] 末行应提示勿空转调用 play_update_goal
     h.host.rootCtx.play.setGoal({
@@ -2383,7 +2387,7 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
     const backoffZeroContent = dispatchedScheduleTriggers[3].content;
     const backoffZeroLastLine = backoffZeroContent.trimEnd().split('\n').at(-1) ?? '';
     assert.ok(
-      backoffZeroLastLine.includes('主动求助静默退避中') && backoffZeroLastLine.includes('勿空转调用 play_update_goal'),
+      backoffZeroLastLine.includes('先别在公屏刷话') && backoffZeroLastLine.includes('不用空转调 play_update_goal'),
       `backoff 0 步目标末行断言失败：${backoffZeroLastLine}`,
     );
     eq('backoff 0 步目标末行不应建议并调用 play_update_goal', backoffZeroLastLine.includes('并调用 play_update_goal'), false);
@@ -2406,8 +2410,8 @@ await runCase('3. [自主巡检] 与 guidance 升级为目标/缺口驱动静默
     unsubCommit();
     const backoffDoneContent = dispatchedScheduleTriggers[4].content;
     assert.ok(
-      backoffDoneContent.includes('主动求助静默退避中') &&
-        backoffDoneContent.includes('当前目标已完成') &&
+      backoffDoneContent.includes('先别在公屏刷话') &&
+        backoffDoneContent.includes('目标已完成') &&
         backoffDoneContent.includes('play_set_goal'),
       backoffDoneContent,
     );
@@ -3032,15 +3036,18 @@ await runCase('3f. 工具端到端目标栈（pushAsSubgoal / 自动弹栈）与
   }
 });
 
-await runCase('3g. 在场分档推理强度（schedule->low / obs->medium / urgent->low / ui-user & deepThink->high 且单回合限2步防失控）', async () => {
+await runCase('3g. 在场思考强度透明控制（默认严格统一跟随主设置；显式配置 world / quick 覆写按档生效；最后一步仍注入收口提示）', async () => {
   const h = await createFullHarness();
   try {
-    const { entityId, scope } = await h.attachEntity('分档推理伙伴', { reasoningEffort: 'high' });
+    // 1. 默认统一模式：仅设 reasoningEffort='high'，所有场景严格按 'high' 运行，不隐式降级
+    const { entityId: unifiedId, scope: unifiedScope } = await h.attachEntity('统一思考伙伴', {
+      reasoningEffort: 'high',
+    });
     const fake = makeFakeGameAdapter();
     h.host.rootCtx.play.registerGame(fake.adapter);
-    await h.joinWorldForEntity(entityId, fake);
+    await h.joinWorldForEntity(unifiedId, fake);
 
-    scope.ctx.tools.register(
+    unifiedScope.ctx.tools.register(
       defineTool({
         name: 'probe_step',
         description: 'Domain-neutral step probe',
@@ -3052,155 +3059,43 @@ await runCase('3g. 在场分档推理强度（schedule->low / obs->medium / urge
         },
       }),
     );
-    scope.ctx.tools.register(
-      defineTool({
-        name: 'probe_observe',
-        description: 'Domain-neutral observation probe',
-        mode: 'read',
-        loops: ['main'],
-        parameters: {
-          type: 'object',
-          properties: {
-            includeGrid: { type: 'boolean' },
-            scope: { type: 'string' },
-          },
-        },
-        async execute() {
-          return { ok: true };
-        },
-      }),
-    );
-    scope.ctx.tools.register(
-      defineTool({
-        name: 'run_js',
-        description: 'Domain-neutral script probe',
-        mode: 'read',
-        loops: ['main'],
-        parameters: { type: 'object', properties: { code: { type: 'string' } } },
-        async execute() {
-          return { ok: true };
-        },
-      }),
-    );
 
-    // 1. ui-user step 0 -> high, step 1 -> medium (no signal)
     let reqStart = h.stub.requests.length;
     h.stub.setScript([
       { text: '', toolCalls: [{ callId: 'g1', name: 'probe_step', arguments: { tag: 's0' } }], stopReason: 'tool_use' },
       { text: '', toolCalls: [{ callId: 'g2', name: 'ui_say', arguments: { text: '收到指令喵' } }], stopReason: 'tool_use' },
     ]);
-    await scope.enqueueTrigger({ sourceKind: 'ui-user', content: '规划一下接下来要做的事' });
-    eq('ui-user 首步使用实体上限 high', h.stub.requests[reqStart].reasoningEffort, 'high');
-    eq('ui-user 后续普通步回落 medium', h.stub.requests[reqStart + 1].reasoningEffort, 'medium');
+    await unifiedScope.enqueueTrigger({ sourceKind: 'ui-user', content: '规划一下接下来要做的事' });
+    eq('统一模式：ui-user 首步使用主设置 high', h.stub.requests[reqStart].reasoningEffort, 'high');
+    eq('统一模式：ui-user 后续步保持 high（不隐式降级）', h.stub.requests[reqStart + 1].reasoningEffort, 'high');
 
-    // 2. urgent observation -> low
     reqStart = h.stub.requests.length;
     h.stub.setScript([
-      { text: '', toolCalls: [{ callId: 'urg-1', name: 'stay_silent', arguments: { reason: 'ok' } }], stopReason: 'tool_use' },
+      { text: '', toolCalls: [{ callId: 'u1', name: 'stay_silent', arguments: { reason: 'ok' } }], stopReason: 'tool_use' },
     ]);
-    await scope.enqueueTrigger({
+    await unifiedScope.enqueueTrigger({
       sourceKind: 'observation',
       content: '突发紧急情况提醒',
       allowSilence: true,
       meta: { priority: 'urgent', urgent: true },
     });
-    eq('紧急 observation 强制降为 low 快反', h.stub.requests[reqStart].reasoningEffort, 'low');
+    eq('统一模式：紧急 observation 也严格遵循主设置 high', h.stub.requests[reqStart].reasoningEffort, 'high');
 
-    // 3. 普通 observation + play_set_goal(deepThink=true) -> step 0 medium -> step 1 high -> step 2 high -> step 3 capped medium
+    // 验证最后一步仍注入 [步数收口提示] 且不再隐式篡改思考强度
     reqStart = h.stub.requests.length;
     h.stub.setScript([
-      {
-        text: '',
-        toolCalls: [
-          {
-            callId: 'dt-0',
-            name: 'play_set_goal',
-            arguments: {
-              goalId: 'complex-layout',
-              title: '复杂空间布局设计',
-              source: 'self',
-              deepThink: true,
-              steps: [{ id: 'plan', label: '精细布局规划', status: 'in_progress' }],
-            },
-          },
-        ],
-        stopReason: 'tool_use',
-      },
-      { text: '', toolCalls: [{ callId: 'dt-1', name: 'probe_step', arguments: { tag: 'h1' } }], stopReason: 'tool_use' },
-      { text: '', toolCalls: [{ callId: 'dt-2', name: 'probe_step', arguments: { tag: 'h2' } }], stopReason: 'tool_use' },
-      {
-        text: '',
-        toolCalls: [
-          {
-            callId: 'dt-3',
-            name: 'play_update_goal',
-            arguments: { goalId: 'complex-layout', stepId: 'plan', status: 'done' },
-          },
-        ],
-        stopReason: 'tool_use',
-      },
-      { text: '', toolCalls: [{ callId: 'dt-4', name: 'stay_silent', arguments: { reason: 'done' } }], stopReason: 'tool_use' },
+      { text: '', toolCalls: [{ callId: 'ls-0', name: 'probe_step', arguments: { tag: 's0' } }], stopReason: 'tool_use' },
+      { text: '', toolCalls: [{ callId: 'ls-1', name: 'probe_step', arguments: { tag: 's1' } }], stopReason: 'tool_use' },
+      { text: '', toolCalls: [{ callId: 'ls-2', name: 'probe_step', arguments: { tag: 's2' } }], stopReason: 'tool_use' },
+      { text: '', toolCalls: [{ callId: 'ls-3', name: 'stay_silent', arguments: { reason: 'done' } }], stopReason: 'tool_use' },
     ]);
-    await scope.enqueueTrigger({
+    await unifiedScope.enqueueTrigger({
       sourceKind: 'observation',
-      content: '常规观测续推',
-      allowSilence: true,
-      maxStepsPerTurn: 6,
-    });
-    eq('常规 observation 首步先用 medium', h.stub.requests[reqStart].reasoningEffort, 'medium');
-    eq('deepThink=true 后第1个后续步升到 high', h.stub.requests[reqStart + 1].reasoningEffort, 'high');
-    eq('deepThink=true 后第2个后续步保持 high', h.stub.requests[reqStart + 2].reasoningEffort, 'high');
-    eq('单回合超过2步 high 上限后防失控回落到 medium', h.stub.requests[reqStart + 3].reasoningEffort, 'medium');
-
-    // 4. schedule 自主巡检首步 -> low
-    for (let w = 0; w < 60 && h.timerHarness.activeList().length < 1; w += 1) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    h.clock.advance(65_000);
-    reqStart = h.stub.requests.length;
-    h.stub.setScript([
-      { text: '', toolCalls: [{ callId: 'sch-1', name: 'stay_silent', arguments: { reason: 'idle' } }], stopReason: 'tool_use' },
-    ]);
-    await h.timerHarness.fireNext();
-    for (let w = 0; w < 60 && h.stub.requests.length <= reqStart; w += 1) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    eq('schedule 巡检首步使用 low', h.stub.requests[reqStart].reasoningEffort, 'low');
-
-    // 5. 普通 *_observe 保持 medium，run_js 升 high；最后一步注入 [步数收口提示] 且封顶 medium
-    reqStart = h.stub.requests.length;
-    h.stub.setScript([
-      {
-        text: '',
-        toolCalls: [{ callId: 'obs-0', name: 'probe_observe', arguments: { includeGrid: true, scope: 'macro' } }],
-        stopReason: 'tool_use',
-      },
-      {
-        text: '',
-        toolCalls: [{ callId: 'js-1', name: 'run_js', arguments: { code: '1+1' } }],
-        stopReason: 'tool_use',
-      },
-      {
-        text: '',
-        toolCalls: [{ callId: 'mid-2', name: 'probe_step', arguments: { tag: 'step2' } }],
-        stopReason: 'tool_use',
-      },
-      {
-        text: '',
-        toolCalls: [{ callId: 'fin-3', name: 'stay_silent', arguments: { reason: 'done' } }],
-        stopReason: 'tool_use',
-      },
-    ]);
-    await scope.enqueueTrigger({
-      sourceKind: 'observation',
-      content: '普通观测与最后一步收口',
+      content: '最后一步收口检查',
       allowSilence: true,
       maxStepsPerTurn: 4,
     });
-    eq('常规 observation 首步 medium', h.stub.requests[reqStart].reasoningEffort, 'medium');
-    eq('调用 *_observe(includeGrid/macro) 后仍保持 medium', h.stub.requests[reqStart + 1].reasoningEffort, 'medium');
-    eq('调用 run_js 后下一步升为 high', h.stub.requests[reqStart + 2].reasoningEffort, 'high');
-    eq('最后一步收口提示封顶 medium', h.stub.requests[reqStart + 3].reasoningEffort, 'medium');
+    eq('统一模式：最后一步仍保持 high', h.stub.requests[reqStart + 3].reasoningEffort, 'high');
     const lastStepMsgText = h.stub.requests[reqStart + 3].messages
       .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
       .join('\n');
@@ -3211,6 +3106,78 @@ await runCase('3g. 在场分档推理强度（schedule->low / obs->medium / urge
     eq('非最后一步不提前注入 [步数收口提示]', midStepMsgText.includes('[步数收口提示]'), false);
   } finally {
     await h.destroy();
+  }
+
+  // 2. 显式场景覆写模式（独立 harness 隔离定时器）：主设置 high，世界游玩 medium，快速反应 low
+  const h2 = await createFullHarness();
+  try {
+    const fake2 = makeFakeGameAdapter();
+    h2.host.rootCtx.play.registerGame(fake2.adapter);
+    const { entityId: tieredId, scope: tieredScope } = await h2.attachEntity('显式分档伙伴', {
+      reasoningEffort: 'high',
+      reasoningEffortWorld: 'medium',
+      reasoningEffortQuick: 'low',
+    });
+    await h2.joinWorldForEntity(tieredId, fake2);
+    tieredScope.ctx.tools.register(
+      defineTool({
+        name: 'probe_step',
+        description: 'Domain-neutral step probe',
+        mode: 'read',
+        loops: ['main'],
+        parameters: { type: 'object', properties: { tag: { type: 'string' } } },
+        async execute(args) {
+          return { ok: true, tag: args?.tag ?? null };
+        },
+      }),
+    );
+
+    let reqStart = h2.stub.requests.length;
+    h2.stub.setScript([
+      { text: '', toolCalls: [{ callId: 't-ui', name: 'ui_say', arguments: { text: '收到' } }], stopReason: 'tool_use' },
+    ]);
+    await tieredScope.enqueueTrigger({ sourceKind: 'ui-user', content: '桌面对话测试' });
+    eq('显式覆写：桌面对话使用主设置 high', h2.stub.requests[reqStart].reasoningEffort, 'high');
+
+    reqStart = h2.stub.requests.length;
+    h2.stub.setScript([
+      { text: '', toolCalls: [{ callId: 't-obs', name: 'stay_silent', arguments: { reason: 'ok' } }], stopReason: 'tool_use' },
+    ]);
+    await tieredScope.enqueueTrigger({
+      sourceKind: 'observation',
+      content: '常规世界观察',
+      allowSilence: true,
+    });
+    eq('显式覆写：常规世界观察使用 reasoningEffortWorld=medium', h2.stub.requests[reqStart].reasoningEffort, 'medium');
+
+    reqStart = h2.stub.requests.length;
+    h2.stub.setScript([
+      { text: '', toolCalls: [{ callId: 't-urg', name: 'stay_silent', arguments: { reason: 'ok' } }], stopReason: 'tool_use' },
+    ]);
+    await tieredScope.enqueueTrigger({
+      sourceKind: 'observation',
+      content: '紧急提醒',
+      allowSilence: true,
+      meta: { priority: 'urgent', urgent: true },
+    });
+    eq('显式覆写：紧急事件使用 reasoningEffortQuick=low', h2.stub.requests[reqStart].reasoningEffort, 'low');
+
+    for (let w = 0; w < 60 && h2.timerHarness.activeList().length < 1; w += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    h2.clock.advance(65_000);
+    reqStart = h2.stub.requests.length;
+    h2.stub.setScript([
+      { text: '', toolCalls: [{ callId: 'sch-1', name: 'stay_silent', arguments: { reason: 'idle' } }], stopReason: 'tool_use' },
+    ]);
+    await h2.timerHarness.fireNext();
+    for (let w = 0; w < 60 && h2.stub.requests.length <= reqStart; w += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const firedReq = h2.stub.requests[reqStart];
+    eq('显式覆写：schedule 巡检首步使用 reasoningEffortQuick=low', firedReq.reasoningEffort, 'low');
+  } finally {
+    await h2.destroy();
   }
 });
 

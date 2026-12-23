@@ -20,10 +20,14 @@
  */
 
 import type { Usage } from '../kernel/quota-ledger.js';
+import { estimateApproxTokens } from '../kernel/token-meter.js';
 import { ANTHROPIC_VERSION } from '../provider-config/schema.js';
 import type {
   Json,
+  LlmContentPart,
+  LlmImageMimeType,
   LlmMessage,
+  LlmStreamDelta,
   ReasoningEffort,
   StopReason,
   ToolCall,
@@ -38,8 +42,29 @@ export const ANTHROPIC_API_VERSION = ANTHROPIC_VERSION;
 /** 真实服务端上报的用量。 */
 const REAL_METER = 'server-reported';
 
+export interface AnthropicCacheControl {
+  readonly type: 'ephemeral';
+}
+
 export type AnthropicContentBlock =
-  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'text';
+      readonly text: string;
+      readonly cache_control?: AnthropicCacheControl;
+    }
+  | {
+      readonly type: 'thinking';
+      readonly thinking: string;
+      readonly signature?: string;
+    }
+  | {
+      readonly type: 'image';
+      readonly source: {
+        readonly type: 'base64';
+        readonly media_type: LlmImageMimeType;
+        readonly data: string;
+      };
+    }
   | {
       readonly type: 'tool_use';
       readonly id: string;
@@ -51,7 +76,30 @@ export type AnthropicContentBlock =
       readonly tool_use_id: string;
       readonly content: string;
       readonly is_error?: true;
+      readonly cache_control?: AnthropicCacheControl;
     };
+
+function toAnthropicUserContent(
+  content: string | readonly LlmContentPart[],
+): string | AnthropicContentBlock[] {
+  if (typeof content === 'string') return content;
+  const blocks: AnthropicContentBlock[] = [];
+  for (const part of content) {
+    if (part.type === 'text') {
+      if (part.text !== '') blocks.push({ type: 'text', text: part.text });
+    } else {
+      blocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: part.mimeType,
+          data: part.base64,
+        },
+      });
+    }
+  }
+  return blocks;
+}
 
 export interface AnthropicMessage {
   readonly role: 'user' | 'assistant';
@@ -129,9 +177,11 @@ function appendAnthropicMessage(
  */
 export function splitSystemPrompt(
   messages: readonly LlmMessage[],
+  options?: { readonly allowUnsignedThinking?: boolean },
 ): { system: string | null; messages: AnthropicMessage[] } {
   const systemParts: string[] = [];
   const rest: AnthropicMessage[] = [];
+  const allowUnsignedThinking = options?.allowUnsignedThinking === true;
 
   for (const message of messages) {
     if (message.role === 'system') {
@@ -151,12 +201,25 @@ export function splitSystemPrompt(
     }
 
     if (message.role === 'assistant') {
-      if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
+      const hasReasoning =
+        typeof message.reasoning === 'string' && message.reasoning !== '';
+      const hasSignature =
+        typeof message.reasoningSignature === 'string' && message.reasoningSignature !== '';
+      const includeThinking = hasReasoning && (hasSignature || allowUnsignedThinking);
+
+      if (includeThinking || (message.toolCalls !== undefined && message.toolCalls.length > 0)) {
         const blocks: AnthropicContentBlock[] = [];
+        if (includeThinking) {
+          blocks.push({
+            type: 'thinking',
+            thinking: message.reasoning!,
+            ...(hasSignature ? { signature: message.reasoningSignature! } : {}),
+          });
+        }
         if (message.content !== '') {
           blocks.push({ type: 'text', text: message.content });
         }
-        for (const tc of message.toolCalls) {
+        for (const tc of message.toolCalls ?? []) {
           blocks.push({
             type: 'tool_use',
             id: tc.callId,
@@ -171,7 +234,7 @@ export function splitSystemPrompt(
       continue;
     }
 
-    appendAnthropicMessage(rest, { role: 'user', content: message.content });
+    appendAnthropicMessage(rest, { role: 'user', content: toAnthropicUserContent(message.content) });
   }
 
   if (rest.length > 0 && rest[0] !== undefined && rest[0].role === 'assistant') {
@@ -227,32 +290,78 @@ const ANTHROPIC_THINKING_BUDGETS: Readonly<Record<'low' | 'medium' | 'high' | 'm
   max: 16384,
 };
 
+const ANTHROPIC_MIN_CACHEABLE_PREFIX_TOKENS = 1024;
+const EPHEMERAL_CACHE_CONTROL: AnthropicCacheControl = { type: 'ephemeral' };
+
+function attachCacheControlToUserMessage(msg: AnthropicMessage): AnthropicMessage {
+  if (typeof msg.content === 'string') {
+    if (msg.content === '') return msg;
+    return {
+      role: msg.role,
+      content: [{ type: 'text', text: msg.content, cache_control: EPHEMERAL_CACHE_CONTROL }],
+    };
+  }
+  const blocks = [...msg.content];
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const b = blocks[i];
+    if (b === undefined) continue;
+    if (b.type === 'text' || b.type === 'tool_result') {
+      blocks[i] = { ...b, cache_control: EPHEMERAL_CACHE_CONTROL };
+      return { role: msg.role, content: blocks };
+    }
+  }
+  return msg;
+}
+
 export function buildAnthropicBody(input: {
   readonly modelId: string;
+  readonly baseUrl?: string;
   readonly messages: readonly LlmMessage[];
   readonly maxOutputTokens: number | null;
   readonly reasoningEffort?: ReasoningEffort | null;
   readonly tools?: readonly ToolSchema[];
   readonly toolChoice?: ToolChoice;
+  readonly enablePromptCache?: boolean;
 }): string {
-  const { system, messages } = splitSystemPrompt(input.messages);
+  const isDeepSeek =
+    input.modelId.toLowerCase().includes('deepseek') ||
+    (typeof input.baseUrl === 'string' && input.baseUrl.toLowerCase().includes('deepseek'));
+  const { system, messages } = splitSystemPrompt(input.messages, {
+    allowUnsignedThinking: isDeepSeek,
+  });
   const hasTools = input.tools !== undefined && input.tools.length > 0;
   const effort = input.reasoningEffort;
   const hasForcedToolChoice = hasTools && input.toolChoice === 'required';
-  const hasPriorAssistantToolUse = messages.some(
-    (m) =>
-      m.role === 'assistant' &&
-      Array.isArray(m.content) &&
-      m.content.some((b) => b.type === 'tool_use'),
-  );
+  const hasUnsignedPriorAssistantToolUse =
+    !isDeepSeek &&
+    input.messages.some(
+      (m) =>
+        m.role === 'assistant' &&
+        m.toolCalls !== undefined &&
+        m.toolCalls.length > 0 &&
+        !(typeof m.reasoningSignature === 'string' && m.reasoningSignature !== ''),
+    );
+
   let maxTokens = input.maxOutputTokens ?? 8192;
-  let thinkingConfig: { readonly type: 'enabled'; readonly budget_tokens: number } | null = null;
-  if (
+  let thinkingConfig:
+    | { readonly type: 'enabled'; readonly budget_tokens: number }
+    | { readonly type: 'enabled' | 'disabled' }
+    | null = null;
+  let deepSeekOutputEffort: 'low' | 'high' | 'max' | null = null;
+
+  if (isDeepSeek && effort !== undefined && effort !== null) {
+    if (effort === 'none') {
+      thinkingConfig = { type: 'disabled' };
+    } else if (!hasForcedToolChoice) {
+      thinkingConfig = { type: 'enabled' };
+      deepSeekOutputEffort = effort === 'low' ? 'low' : effort === 'max' ? 'max' : 'high';
+    }
+  } else if (
     effort !== undefined &&
     effort !== null &&
     effort !== 'none' &&
     !hasForcedToolChoice &&
-    !hasPriorAssistantToolUse
+    !hasUnsignedPriorAssistantToolUse
   ) {
     const budget = ANTHROPIC_THINKING_BUDGETS[effort];
     if (input.maxOutputTokens === null) {
@@ -264,20 +373,66 @@ export function buildAnthropicBody(input: {
     }
   }
 
+  const serializedTools = hasTools
+    ? input.tools!.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+        ...(isDeepSeek && t.deferLoading === true ? { defer_loading: true } : {}),
+      }))
+    : null;
+  const prefixTokensEstimate =
+    (system !== null ? estimateApproxTokens(system) : 0) +
+    (serializedTools !== null ? estimateApproxTokens(JSON.stringify(serializedTools)) : 0);
+  const shouldAttachCacheControl =
+    !isDeepSeek &&
+    (input.enablePromptCache === true ||
+      (input.enablePromptCache !== false &&
+        prefixTokensEstimate >= ANTHROPIC_MIN_CACHEABLE_PREFIX_TOKENS));
+
+  const systemField =
+    system === null || system === ''
+      ? null
+      : shouldAttachCacheControl
+        ? [{ type: 'text' as const, text: system, cache_control: EPHEMERAL_CACHE_CONTROL }]
+        : system;
+
+  const toolsField =
+    serializedTools === null
+      ? null
+      : shouldAttachCacheControl && serializedTools.length > 0
+        ? serializedTools.map((t, idx) =>
+            idx === serializedTools.length - 1 ? { ...t, cache_control: EPHEMERAL_CACHE_CONTROL } : t,
+          )
+        : serializedTools;
+
+  let wireMessages = messages;
+  if (shouldAttachCacheControl && messages.length >= 2) {
+    let targetIdx = -1;
+    for (let i = messages.length - 2; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'user') {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx >= 0) {
+      wireMessages = messages.map((m, idx) =>
+        idx === targetIdx ? attachCacheControlToUserMessage(m) : m,
+      );
+    }
+  }
+
   return JSON.stringify({
     model: input.modelId,
     // Anthropic 必须给；没配置时用 8192（Claude 全系都支持这个量级）
     max_tokens: maxTokens,
     ...(thinkingConfig === null ? {} : { thinking: thinkingConfig }),
-    messages,
-    ...(system === null ? {} : { system }),
-    ...(hasTools
+    ...(deepSeekOutputEffort === null ? {} : { output_config: { effort: deepSeekOutputEffort } }),
+    messages: wireMessages,
+    ...(systemField === null ? {} : { system: systemField }),
+    ...(toolsField !== null
       ? {
-          tools: input.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            input_schema: t.parameters,
-          })),
+          tools: toolsField,
           ...(input.toolChoice === undefined
             ? {}
             : { tool_choice: mapAnthropicToolChoice(input.toolChoice) }),
@@ -349,36 +504,60 @@ export const REDACTED_THINKING_MARKER = '[redacted_thinking]';
  *
  * 返回 `errorMessage` 字段而非抛错：调用方要按 HTTP 状态与流内错误一起判断。
  */
-export function parseAnthropicStream(raw: string): {
-  text: string;
-  toolCalls: readonly ToolCall[];
-  usage: Usage | null;
-  errorMessage: string | null;
-  stopReason: string | null;
-  reasoning?: string;
-} {
+export interface AnthropicStreamParseResult {
+  readonly text: string;
+  readonly toolCalls: readonly ToolCall[];
+  readonly usage: Usage | null;
+  readonly errorMessage: string | null;
+  readonly stopReason: string | null;
+  readonly reasoning?: string;
+  readonly reasoningSignature?: string;
+}
+
+export interface AnthropicIncrementalStreamParser {
+  push(chunk: string): void;
+  finish(): AnthropicStreamParseResult;
+}
+
+export function createAnthropicStreamParser(
+  onDelta?: (delta: LlmStreamDelta) => void,
+): AnthropicIncrementalStreamParser {
   let text = '';
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
+  let cacheReadTokens: number | null = null;
+  let cacheWriteTokens: number | null = null;
   let errorMessage: string | null = null;
   let stopReason: string | null = null;
   /** 思考过程累加器（`thinking` 初值 + `thinking_delta` + `[redacted_thinking]` 标记）。 */
   let reasoning = '';
+  /** Anthropic thinking block signature（透传用于多步 tool_use 回放，绝不暴露给人类文本）。 */
+  let thinkingSignature = '';
   const blocks = new Map<number, PendingAnthropicBlock>();
+  let lineBuffer = '';
 
-  for (const line of raw.split('\n')) {
+  const emitDelta = (delta: LlmStreamDelta): void => {
+    if (onDelta === undefined) return;
+    try {
+      onDelta(delta);
+    } catch {
+      /* 观测回调异常绝不破坏协议流解析 */
+    }
+  };
+
+  const processLine = (line: string): void => {
     const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
+    if (!trimmed.startsWith('data:')) return;
     const payload = trimmed.slice('data:'.length).trim();
-    if (payload === '' || payload === '[DONE]') continue;
+    if (payload === '' || payload === '[DONE]') return;
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);
     } catch {
-      continue; // 单个坏块不中断整轮
+      return; // 单个坏块不中断整轮
     }
-    if (parsed === null || typeof parsed !== 'object') continue;
+    if (parsed === null || typeof parsed !== 'object') return;
 
     const event = parsed as {
       type?: unknown;
@@ -387,6 +566,7 @@ export function parseAnthropicStream(raw: string): {
         type?: unknown;
         text?: unknown;
         thinking?: unknown;
+        signature?: unknown;
         id?: unknown;
         name?: unknown;
         input?: unknown;
@@ -395,18 +575,31 @@ export function parseAnthropicStream(raw: string): {
         type?: unknown;
         text?: unknown;
         thinking?: unknown;
+        signature?: unknown;
         partial_json?: unknown;
         stop_reason?: unknown;
       };
-      message?: { usage?: { input_tokens?: unknown; output_tokens?: unknown } };
-      usage?: { input_tokens?: unknown; output_tokens?: unknown };
+      message?: {
+        usage?: {
+          input_tokens?: unknown;
+          output_tokens?: unknown;
+          cache_read_input_tokens?: unknown;
+          cache_creation_input_tokens?: unknown;
+        };
+      };
+      usage?: {
+        input_tokens?: unknown;
+        output_tokens?: unknown;
+        cache_read_input_tokens?: unknown;
+        cache_creation_input_tokens?: unknown;
+      };
       error?: { message?: unknown; type?: unknown };
     };
 
     if (event.type === 'error') {
       const message = event.error?.message;
       errorMessage = typeof message === 'string' ? message : '模型服务返回错误事件';
-      continue;
+      return;
     }
 
     if (event.type === 'content_block_start') {
@@ -423,18 +616,30 @@ export function parseAnthropicStream(raw: string): {
           !Array.isArray(cb.input)
             ? (cb.input as Json)
             : undefined;
+        const callId = typeof cb.id === 'string' ? cb.id : '';
+        const name = typeof cb.name === 'string' ? cb.name : '';
         blocks.set(idx, {
           type: 'tool_use',
-          id: typeof cb.id === 'string' ? cb.id : '',
-          name: typeof cb.name === 'string' ? cb.name : '',
+          id: callId,
+          name,
           initialInput,
           argsRaw: '',
           hasInputDelta: false,
+        });
+        emitDelta({
+          kind: 'tool-call',
+          index: idx,
+          ...(callId !== '' ? { callId } : {}),
+          ...(name !== '' ? { name } : {}),
         });
       } else if (cb?.type === 'thinking') {
         // 思考块：初值可能是空串，真正的正文在后续 thinking_delta 里。
         if (typeof cb.thinking === 'string' && cb.thinking !== '') {
           reasoning += cb.thinking;
+          emitDelta({ kind: 'reasoning', text: cb.thinking });
+        }
+        if (typeof cb.signature === 'string' && cb.signature !== '') {
+          thinkingSignature += cb.signature;
         }
         blocks.set(idx, {
           type: 'thinking',
@@ -447,7 +652,9 @@ export function parseAnthropicStream(raw: string): {
       } else if (cb?.type === 'redacted_thinking') {
         // 被脱敏的思考块没有可读内容。记录"发生过"这一事实，
         // 而不是静默丢弃 —— 否则排障时看到"模型没思考"是错误结论。
-        reasoning += reasoning === '' ? REDACTED_THINKING_MARKER : `\n${REDACTED_THINKING_MARKER}`;
+        const chunkText = reasoning === '' ? REDACTED_THINKING_MARKER : `\n${REDACTED_THINKING_MARKER}`;
+        reasoning += chunkText;
+        emitDelta({ kind: 'reasoning', text: chunkText });
         blocks.set(idx, {
           type: 'thinking',
           id: '',
@@ -459,6 +666,7 @@ export function parseAnthropicStream(raw: string): {
       } else if (cb?.type === 'text') {
         if (typeof cb.text === 'string' && cb.text !== '') {
           text += cb.text;
+          emitDelta({ kind: 'text', text: cb.text });
         }
         blocks.set(idx, {
           type: 'text',
@@ -478,18 +686,26 @@ export function parseAnthropicStream(raw: string): {
           hasInputDelta: false,
         });
       }
-      continue;
+      return;
     }
 
     if (event.type === 'content_block_delta') {
       // 只取 text_delta / input_json_delta / thinking_delta；signature_delta 不计入任何人类可读文本。
       if (event.delta?.type === 'text_delta' && typeof event.delta.text === 'string') {
         text += event.delta.text;
+        if (event.delta.text !== '') emitDelta({ kind: 'text', text: event.delta.text });
       } else if (
         event.delta?.type === 'thinking_delta' &&
         typeof event.delta.thinking === 'string'
       ) {
         reasoning += event.delta.thinking;
+        if (event.delta.thinking !== '') emitDelta({ kind: 'reasoning', text: event.delta.thinking });
+      } else if (
+        event.delta?.type === 'signature_delta' &&
+        typeof event.delta.signature === 'string'
+      ) {
+        // signature_delta 仅供多步 tool_use thinking 回放，不进 text/reasoning。
+        thinkingSignature += event.delta.signature;
       } else if (
         event.delta?.type === 'input_json_delta' &&
         typeof event.delta.partial_json === 'string'
@@ -502,20 +718,43 @@ export function parseAnthropicStream(raw: string): {
         if (block !== undefined && block.type === 'tool_use') {
           block.argsRaw += event.delta.partial_json;
           block.hasInputDelta = true;
+          if (event.delta.partial_json !== '') {
+            emitDelta({
+              kind: 'tool-call',
+              index: idx,
+              ...(block.id !== '' ? { callId: block.id } : {}),
+              ...(block.name !== '' ? { name: block.name } : {}),
+              argsDelta: event.delta.partial_json,
+            });
+          }
         }
       }
-      continue;
+      return;
     }
 
     if (event.type === 'content_block_stop') {
-      continue;
+      return;
     }
 
     if (event.type === 'message_start') {
       const usage = event.message?.usage;
       if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
       if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
-      continue;
+      if (
+        typeof usage?.cache_read_input_tokens === 'number' &&
+        Number.isInteger(usage.cache_read_input_tokens) &&
+        usage.cache_read_input_tokens >= 0
+      ) {
+        cacheReadTokens = usage.cache_read_input_tokens;
+      }
+      if (
+        typeof usage?.cache_creation_input_tokens === 'number' &&
+        Number.isInteger(usage.cache_creation_input_tokens) &&
+        usage.cache_creation_input_tokens >= 0
+      ) {
+        cacheWriteTokens = usage.cache_creation_input_tokens;
+      }
+      return;
     }
 
     if (event.type === 'message_delta') {
@@ -526,54 +765,106 @@ export function parseAnthropicStream(raw: string): {
         outputTokens = usage.output_tokens;
       }
       if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
-      continue;
+      if (
+        typeof usage?.cache_read_input_tokens === 'number' &&
+        Number.isInteger(usage.cache_read_input_tokens) &&
+        usage.cache_read_input_tokens >= 0
+      ) {
+        cacheReadTokens = usage.cache_read_input_tokens;
+      }
+      if (
+        typeof usage?.cache_creation_input_tokens === 'number' &&
+        Number.isInteger(usage.cache_creation_input_tokens) &&
+        usage.cache_creation_input_tokens >= 0
+      ) {
+        cacheWriteTokens = usage.cache_creation_input_tokens;
+      }
     }
-  }
-
-  const toolCalls: ToolCall[] = [];
-  const orderedBlocks = [...blocks.entries()].sort((a, b) => a[0] - b[0]);
-  for (const [idx, block] of orderedBlocks) {
-    if (block.type !== 'tool_use') continue;
-    const callId = block.id !== '' ? block.id : `toolu_${idx}`;
-    if (block.argsRaw.trim() !== '') {
-      const parsedArgs = parseToolArguments(block.argsRaw);
-      toolCalls.push({
-        callId,
-        name: block.name,
-        arguments: parsedArgs.arguments,
-        ...(parsedArgs.parseError === undefined ? {} : { parseError: parsedArgs.parseError }),
-        ...(parsedArgs.rawArguments === undefined ? {} : { rawArguments: parsedArgs.rawArguments }),
-      });
-    } else if (!block.hasInputDelta && block.initialInput !== undefined) {
-      toolCalls.push({
-        callId,
-        name: block.name,
-        arguments: block.initialInput,
-      });
-    } else {
-      toolCalls.push({
-        callId,
-        name: block.name,
-        arguments: {},
-      });
-    }
-  }
-
-  const usage =
-    inputTokens === null && outputTokens === null
-      ? null
-      : {
-          inputTokens: inputTokens ?? 0,
-          outputTokens: outputTokens ?? 0,
-          meter: REAL_METER,
-        };
+  };
 
   return {
-    text,
-    toolCalls,
-    usage,
-    errorMessage,
-    stopReason,
-    ...(reasoning === '' ? {} : { reasoning }),
+    push(chunk: string): void {
+      if (chunk === '') return;
+      lineBuffer += chunk;
+      const lines = lineBuffer.split('\n');
+      lineBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    },
+    finish(): AnthropicStreamParseResult {
+      if (lineBuffer !== '') {
+        processLine(lineBuffer);
+        lineBuffer = '';
+      }
+
+      const toolCalls: ToolCall[] = [];
+      const orderedBlocks = [...blocks.entries()].sort((a, b) => a[0] - b[0]);
+      for (const [idx, block] of orderedBlocks) {
+        if (block.type !== 'tool_use') continue;
+        const callId = block.id !== '' ? block.id : `toolu_${idx}`;
+        if (block.argsRaw.trim() !== '') {
+          const parsedArgs = parseToolArguments(block.argsRaw);
+          toolCalls.push({
+            callId,
+            name: block.name,
+            arguments: parsedArgs.arguments,
+            ...(parsedArgs.parseError === undefined ? {} : { parseError: parsedArgs.parseError }),
+            ...(parsedArgs.rawArguments === undefined ? {} : { rawArguments: parsedArgs.rawArguments }),
+          });
+        } else if (!block.hasInputDelta && block.initialInput !== undefined) {
+          toolCalls.push({
+            callId,
+            name: block.name,
+            arguments: block.initialInput,
+          });
+        } else {
+          toolCalls.push({
+            callId,
+            name: block.name,
+            arguments: {},
+          });
+        }
+      }
+
+      const hasAnyUsage =
+        inputTokens !== null ||
+        outputTokens !== null ||
+        cacheReadTokens !== null ||
+        cacheWriteTokens !== null;
+      const usage = !hasAnyUsage
+        ? null
+        : {
+            inputTokens: (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0),
+            outputTokens: outputTokens ?? 0,
+            meter: REAL_METER,
+            ...(cacheReadTokens !== null ? { cacheReadTokens } : {}),
+            ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}),
+          };
+
+      return {
+        text,
+        toolCalls,
+        usage,
+        errorMessage,
+        stopReason,
+        ...(reasoning === '' ? {} : { reasoning }),
+        ...(thinkingSignature === '' ? {} : { reasoningSignature: thinkingSignature }),
+      };
+    },
   };
+}
+
+export function parseAnthropicStream(raw: string): {
+  text: string;
+  toolCalls: readonly ToolCall[];
+  usage: Usage | null;
+  errorMessage: string | null;
+  stopReason: string | null;
+  reasoning?: string;
+  reasoningSignature?: string;
+} {
+  const parser = createAnthropicStreamParser();
+  parser.push(raw);
+  return parser.finish();
 }

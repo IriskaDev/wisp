@@ -49,17 +49,17 @@ const CHANNEL_SILENCE_POLICY_SECTION: PromptSection = {
   loops: ['main'],
   text: [
     '发言与沉默渠道规则：',
-    '- 普通输出文本仅作内部思考，绝不发送到桌面一对一私聊、游戏聊天或任何外部频道；你的内部思考同样保持你自己的第一人称视角，只有需要对外发言时才通过显式渠道工具表达（可直接调工具，无需每次额外输出独白）。',
-    '- 可用发言工具按渠道区分：桌面一对一私聊调 `ui_say`；游戏内聊天调当前游玩情境提示的游戏发言工具；同伴互聊调 `message_peer`。',
-    '- 根据实际交互场景决定发言渠道：用户在桌面 UI 直接向你发话（`ui-user`）时调 `ui_say` 回复（不可沉默）；玩家在游戏内聊天发话或主动播报游戏内遭遇/求助时，调游戏发言工具在游戏内回应，绝不用 `ui_say` 刷屏桌面私聊。',
-    '- 外部观察、自主巡检或无需对外发声时：默认保持沉默（调用 `stay_silent` 或不调用任何发言工具）。',
+    '- 普通输出文本仅作内部思考，绝不发往任何外部频道；内部思考保持第一人称视角，需对外发言时再调显式渠道工具（无需每次额外输出独白）。',
+    '- 渠道分工：桌面私聊（`ui-user`，一对一，不可沉默）调 `ui_say`；游戏公屏调游玩情境提示的发言工具，绝不用 `ui_say` 刷屏；同伴互聊调 `message_peer`。',
+    '- 多人公屏（`external`）允许不做任何回应：收到任意对话先判断是不是对你说的（看称呼/上下文/朝向）；若不是，再判断是否要插嘴，不插嘴直接调 `stay_silent`（勿抢接别人的活）。',
+    '- 外部观察、自主巡检或无需发声时，默认调用 `stay_silent` 保持沉默。',
   ].join('\n'),
 };
 
 const staySilentTool = defineTool<StaySilentArgs, StaySilentResult>({
   name: STAY_SILENT_TOOL_NAME,
   description:
-    'End the current turn silently without sending any external speech. Only available on turns where silence is allowed (external, observation, peer, or schedule triggers).',
+    'End the current turn silently without sending any external speech. Available on turns where silence is allowed (external/public game chat addressed to someone else when you choose not to chime in, observation, peer, or schedule triggers).',
   mode: 'write',
   loops: ['main'],
   parameters: STAY_SILENT_PARAMETERS,

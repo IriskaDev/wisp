@@ -219,14 +219,14 @@ function makeEntityScope(ctx, memory, memoryFlag = 'full', entityId = 'entity-te
     persona: {
       files: {
         'IDENTITY.md': 'test',
-        'CONDUCT.md': 'test',
+        'SAFETY.md': 'test',
         'SPEECH_STYLE.md': 'test',
         'RELATIONSHIPS.md': 'test',
       },
       fingerprint: 'fp-test',
       bytes: {
         'IDENTITY.md': 4,
-        'CONDUCT.md': 4,
+        'SAFETY.md': 4,
         'SPEECH_STYLE.md': 4,
         'RELATIONSHIPS.md': 4,
       },
@@ -1086,6 +1086,115 @@ await test('8. 卸载 Cordis 插件 Fiber 后，hooks / prompt section / tools �
   assert.equal(calls.search.length, 0, '卸载后 prompt/assemble 钩子不得再调用 search');
   assert.equal(state.recentTurns.length, 0);
   assert.equal(state.memorySnippets.length, 0);
+});
+
+await test('9. KV-Cache 前缀稳定：近期经历使用不可变绝对时间 + 游戏内对话分块滑动（16..24 再踢 8）', async () => {
+  const { ctx, fiber } = await setupPluginContext();
+  try {
+    const baseMs = Date.UTC(2026, 11, 19, 13, 0, 0); // 2026-12-19 21:00 CST
+    const playTurns = [];
+    const { handle } = createFakeMemoryHandle({
+      recallResult: {
+        profile: [],
+        recentEpisodes: [
+          {
+            episodeId: 'ep-abs-1',
+            summary: '在矿洞里发现一片露天铁矿',
+            sessionId: 's1',
+            sourceEventIds: ['ev-1'],
+            salienceCount: 1,
+            emotionTag: null,
+            createdAtMs: baseMs,
+          },
+        ],
+        matchedMemories: [],
+      },
+      recentTurns: [],
+    });
+    handle.readRecent = async (_limit, opts) => {
+      if (opts?.kinds?.includes('play_event')) {
+        return [...playTurns].reverse();
+      }
+      return [];
+    };
+
+    const scope = makeEntityScope(ctx, handle, 'full', 'ent-kv-chunk');
+
+    // Mock Clock jump +3 minutes: episode snippet MUST remain byte-identical!
+    const origNow = Date.now;
+    let fakeNow = baseMs + 23 * 60_000;
+    Date.now = () => fakeNow;
+    let epLineA;
+    let epLineB;
+    try {
+      const sA = makeAssemblyState(scope, makeTrigger({ content: '测试1' }));
+      await ctx.serial('prompt/assemble', sA);
+      epLineA = sA.memorySnippets.find((s) => s.includes('在矿洞里发现一片露天铁矿'));
+
+      fakeNow += 3 * 60_000;
+      const sB = makeAssemblyState(scope, makeTrigger({ content: '测试1' }));
+      await ctx.serial('prompt/assemble', sB);
+      epLineB = sB.memorySnippets.find((s) => s.includes('在矿洞里发现一片露天铁矿'));
+    } finally {
+      Date.now = origNow;
+    }
+    assert.ok(epLineA && epLineB);
+    assert.equal(epLineA.includes('分钟前'), false, `不得含相对分钟数: ${epLineA}`);
+    assert.equal(epLineA, epLineB, '跨分钟推进后近期经历行必须逐字节一致');
+
+    // Seed 1..24 play turns: line 0 (oldest kept = m0) must NEVER shift while growing 16 -> 24
+    for (let i = 0; i < 16; i += 1) {
+      playTurns.push({
+        turnId: `pt-${i}`,
+        eventId: `ev-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `m${i}`,
+        createdAtMs: baseMs + i * 10_000,
+        requestId: null,
+      });
+    }
+    const assembleExt = async () => {
+      const st = makeAssemblyState(scope, makeTrigger({ sourceKind: 'observation', content: 'obs' }));
+      st.includeRecentExternalDialogue = true;
+      st.recentExternalTurns = [];
+      await ctx.serial('prompt/assemble', st);
+      return st.recentExternalTurns;
+    };
+
+    const ext16 = await assembleExt();
+    assert.equal(ext16.length, 16);
+    assert.equal(ext16[ext16.length - 1].content, 'm0');
+
+    for (let i = 16; i < 24; i += 1) {
+      playTurns.push({
+        turnId: `pt-${i}`,
+        eventId: `ev-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `m${i}`,
+        createdAtMs: baseMs + i * 10_000,
+        requestId: null,
+      });
+      const extCur = await assembleExt();
+      assert.equal(extCur.length, i + 1);
+      assert.equal(extCur[extCur.length - 1].content, 'm0', `第 ${i + 1} 条时首条历史仍应保持 m0`);
+    }
+
+    // 25th turn (>24): chunk-evict oldest 8 -> oldest kept becomes m8 (17 turns retained: m8..m24)
+    playTurns.push({
+      turnId: 'pt-24',
+      eventId: 'ev-24',
+      role: 'user',
+      content: 'm24',
+      createdAtMs: baseMs + 24 * 10_000,
+      requestId: null,
+    });
+    const ext25 = await assembleExt();
+    assert.equal(ext25.length, 17, '超过 24 条后应批量淘汰最老 8 条，保留 m8..m24 共 17 条');
+    assert.equal(ext25[ext25.length - 1].content, 'm8');
+    assert.equal(ext25[0].content, 'm24');
+  } finally {
+    await fiber.dispose();
+  }
 });
 
 summary('T1.4a @wisp/plugin-memory 双轨记忆插件');

@@ -13,6 +13,14 @@ import { isUuid, type EntityStatus } from '../kernel/state.js';
 export const REASONING_EFFORT_VALUES = ['none', 'low', 'medium', 'high', 'max'] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORT_VALUES)[number];
 
+export const REASONING_EFFORT_PARAM_KEYS = [
+  'reasoningEffort',
+  'reasoningEffortWorld',
+  'reasoningEffortQuick',
+  'reasoningEffortReflection',
+  'reasoningEffortDistill',
+] as const;
+
 export const MODEL_PARAM_KEYS = [
   'temperature',
   'topP',
@@ -20,7 +28,13 @@ export const MODEL_PARAM_KEYS = [
   'contextWindowTokens',
   'timeoutMs',
   'reasoningEffort',
+  'reasoningEffortWorld',
+  'reasoningEffortQuick',
+  'reasoningEffortReflection',
+  'reasoningEffortDistill',
 ] as const;
+
+export type ReasoningScene = 'world' | 'quick' | 'reflection' | 'distill';
 
 /**
  * 允许配置/解析的最大输入上下文窗口上限（2M tokens）。
@@ -62,6 +76,37 @@ export interface ModelParams {
   readonly timeoutMs: number;
   /** `null` = 不传思考强度，由服务端/模型默认决定；否则显式设定思考开关或强度。 */
   readonly reasoningEffort: ReasoningEffort | null;
+  /** 世界游玩 / 游戏对话的显式思考强度覆写；`null` = 跟随主思考强度。 */
+  readonly reasoningEffortWorld: ReasoningEffort | null;
+  /** 快速反应（紧急中断 / 自主巡检 / 收束发话）的显式思考强度覆写；`null` = 跟随主思考强度。 */
+  readonly reasoningEffortQuick: ReasoningEffort | null;
+  /** 自我复盘的显式思考强度覆写；`null` = 跟随主思考强度。 */
+  readonly reasoningEffortReflection: ReasoningEffort | null;
+  /** 记忆提炼的显式思考强度覆写；`null` = 跟随主思考强度。 */
+  readonly reasoningEffortDistill: ReasoningEffort | null;
+}
+
+/** 按显式场景覆写解析最终思考强度；未单独覆写时严格跟随伙伴主设置，不做隐式降级。 */
+export function resolveSceneReasoningEffort(
+  params: {
+    readonly reasoningEffort?: ReasoningEffort | null;
+    readonly reasoningEffortWorld?: ReasoningEffort | null;
+    readonly reasoningEffortQuick?: ReasoningEffort | null;
+    readonly reasoningEffortReflection?: ReasoningEffort | null;
+    readonly reasoningEffortDistill?: ReasoningEffort | null;
+  },
+  scene: ReasoningScene,
+): ReasoningEffort | null {
+  const override =
+    scene === 'world'
+      ? params.reasoningEffortWorld
+      : scene === 'quick'
+        ? params.reasoningEffortQuick
+        : scene === 'reflection'
+          ? params.reasoningEffortReflection
+          : params.reasoningEffortDistill;
+  if (override !== undefined && override !== null) return override;
+  return params.reasoningEffort ?? null;
 }
 
 export interface EntityWorld {
@@ -117,6 +162,10 @@ export const DEFAULT_MODEL_PARAMS: ModelParams = Object.freeze({
   contextWindowTokens: null,
   timeoutMs: 30_000,
   reasoningEffort: null,
+  reasoningEffortWorld: null,
+  reasoningEffortQuick: null,
+  reasoningEffortReflection: null,
+  reasoningEffortDistill: null,
 });
 
 /** 统一网络/数据集合名，便于日志区分。 */
@@ -197,18 +246,33 @@ export function validateModelParams(raw: unknown): ModelParams {
           MAX_CONTEXT_WINDOW_TOKENS,
         );
   const timeoutMs = pickInt(raw['timeoutMs'], 'model.params.timeoutMs', 1, 120_000);
-  const rawReasoningEffort = raw['reasoningEffort'];
-  let reasoningEffort: ReasoningEffort | null;
-  if (rawReasoningEffort === null || rawReasoningEffort === undefined) {
-    reasoningEffort = null;
-  } else if (
-    typeof rawReasoningEffort === 'string' &&
-    (REASONING_EFFORT_VALUES as readonly string[]).includes(rawReasoningEffort)
-  ) {
-    reasoningEffort = rawReasoningEffort as ReasoningEffort;
-  } else {
-    throw invalid('model.params.reasoningEffort 必须为 null 或 none/low/medium/high/max');
-  }
+  const parseOptionalEffort = (rawVal: unknown, field: string): ReasoningEffort | null => {
+    if (rawVal === null || rawVal === undefined) return null;
+    if (
+      typeof rawVal === 'string' &&
+      (REASONING_EFFORT_VALUES as readonly string[]).includes(rawVal)
+    ) {
+      return rawVal as ReasoningEffort;
+    }
+    throw invalid(`${field} 必须为 null 或 none/low/medium/high/max`);
+  };
+  const reasoningEffort = parseOptionalEffort(raw['reasoningEffort'], 'model.params.reasoningEffort');
+  const reasoningEffortWorld = parseOptionalEffort(
+    raw['reasoningEffortWorld'],
+    'model.params.reasoningEffortWorld',
+  );
+  const reasoningEffortQuick = parseOptionalEffort(
+    raw['reasoningEffortQuick'],
+    'model.params.reasoningEffortQuick',
+  );
+  const reasoningEffortReflection = parseOptionalEffort(
+    raw['reasoningEffortReflection'],
+    'model.params.reasoningEffortReflection',
+  );
+  const reasoningEffortDistill = parseOptionalEffort(
+    raw['reasoningEffortDistill'],
+    'model.params.reasoningEffortDistill',
+  );
 
   // 只有**两边都是数字**时才在这一层校验大小关系；自动模式（窗口为 `null`）
   // 的有效窗口要等 provider/model 解析出来才知道，交叉校验由
@@ -221,7 +285,18 @@ export function validateModelParams(raw: unknown): ModelParams {
     throw invalid('model.params.maxOutputTokens 必须小于 contextWindowTokens');
   }
 
-  return { temperature, topP, maxOutputTokens, contextWindowTokens, timeoutMs, reasoningEffort };
+  return {
+    temperature,
+    topP,
+    maxOutputTokens,
+    contextWindowTokens,
+    timeoutMs,
+    reasoningEffort,
+    reasoningEffortWorld,
+    reasoningEffortQuick,
+    reasoningEffortReflection,
+    reasoningEffortDistill,
+  };
 }
 
 export function expandModelParams(partial: unknown): ModelParams {

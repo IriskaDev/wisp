@@ -9,8 +9,9 @@
  * 未结算按消耗保留。**只清已死亡实例的 kernel.lock，不删 state / journal / DB。**
  */
 
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { QuotaLedger } from '../dist/kernel/quota-ledger.js';
 
 import {
   check,
@@ -442,6 +443,98 @@ async function scenarioCMidReserve() {
   }
 }
 
+async function scenarioDConcurrentReserveAndSettle() {
+  console.log('\n── 场景 D：多实体并发 appendReserve / appendSettle 写串行化防零字节空洞 ──');
+  const dataDir = await makeDataDir('v1-d-');
+  try {
+    const kernelDir = join(dataDir, 'kernel');
+    await mkdir(kernelDir, { recursive: true });
+    const journalPath = join(kernelDir, 'quota.journal');
+    const ledger = await QuotaLedger.open(journalPath, { createIfMissing: true });
+    try {
+      const baseMs = Date.now();
+      const firstBatch = await Promise.all(
+        Array.from({ length: 12 }, (_, idx) =>
+          ledger.appendReserve({
+            requestId: `req-concurrent-init-${idx}`,
+            entityId: idx % 2 === 0 ? 'entity-a' : 'entity-b',
+            providerId: 'prov-1',
+            modelId: 'deepseek-flash',
+            taskType: 'external',
+            rootId: null,
+            chargeAtMs: baseMs + idx,
+            recordAtMs: baseMs + idx,
+            reservedInputTokens: 1000 + idx,
+            reservedOutputTokens: 0,
+            meter: 'approx-token-v1',
+            configVersion: 1,
+            personaFingerprint: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+          }),
+        ),
+      );
+      // 模拟真实双伙伴场景：前 12 条的 settle 与后 12 条的新 reserve 同时并发到达
+      const mixed = await Promise.all([
+        ...firstBatch.map((r, idx) =>
+          ledger.appendSettle(
+            r.requestId,
+            'ok',
+            {
+              inputTokens: 800 + idx,
+              outputTokens: 120,
+              meter: 'provider-exact',
+              ...(idx === 0 ? { cacheReadTokens: 600, cacheWriteTokens: 150 } : {}),
+            },
+            baseMs + 100 + idx,
+          ),
+        ),
+        ...Array.from({ length: 12 }, (_, idx) =>
+          ledger.appendReserve({
+            requestId: `req-concurrent-next-${idx}`,
+            entityId: idx % 2 === 0 ? 'entity-b' : 'entity-a',
+            providerId: 'prov-1',
+            modelId: 'deepseek-flash',
+            taskType: 'external',
+            rootId: null,
+            chargeAtMs: baseMs + 100 + idx,
+            recordAtMs: baseMs + 100 + idx,
+            reservedInputTokens: 2000 + idx,
+            reservedOutputTokens: 0,
+            meter: 'approx-token-v1',
+            configVersion: 1,
+            personaFingerprint: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+          }),
+        ),
+      ]);
+      const allSeqs = [...firstBatch, ...mixed].map((r) => r.seq).sort((a, b) => a - b);
+      eq('D · 36 条并发写入全部生成严格连续 seq 1..36', allSeqs.length, 36);
+      check(
+        'D · 并发写入无重复 seq 无跳号',
+        allSeqs.every((s, idx) => s === idx + 1),
+        `seqs=${allSeqs.slice(0, 6).join(',')}..${allSeqs.slice(-4).join(',')}`,
+      );
+    } finally {
+      await ledger.close();
+    }
+
+    // 关键：重新 open 校验磁盘无零字节空洞、无覆写、每帧 SHA-256 完整
+    const reopened = await QuotaLedger.open(journalPath, { createIfMissing: false });
+    try {
+      const snap = reopened.snapshot();
+      eq('D · 重开账本 lastSeq 仍为 36', snap.lastSeq, 36);
+      eq('D · 重开账本 truncatedTailBytes 为 0', snap.truncatedTailBytes, 0);
+      eq('D · 重开账本 reserves=24', snap.reserves.length, 24);
+      eq('D · 重开账本 settles=12', snap.settles.size, 12);
+      const firstSettle = snap.settles.get('req-concurrent-init-0');
+      eq('D · 重开账本保留 cacheReadTokens', firstSettle?.usage?.cacheReadTokens, 600);
+      eq('D · 重开账本保留 cacheWriteTokens', firstSettle?.usage?.cacheWriteTokens, 150);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await cleanup(dataDir);
+  }
+}
+
 const startedAt = new Date().toISOString();
 console.log(`V1 开始 ${startedAt}`);
 console.log(`repo=${repoRoot}`);
@@ -450,6 +543,7 @@ console.log(`node=${process.version}`);
 await scenarioASettleDone();
 await scenarioBAfterReserve();
 await scenarioCMidReserve();
+await scenarioDConcurrentReserveAndSettle();
 
 const ok = summary('V1');
 process.exit(exitCodeForFailures());

@@ -207,3 +207,25 @@ void handleA.listReflectionExperimentReferences({ domain: 'game:minecraft', owne
 
 // @ts-expect-error listReflectionExperimentReferences 不接受 namespace 字段
 void handleA.listReflectionExperimentReferences({ domain: 'game:minecraft', namespace: entityIdB });
+
+// ---------------------------------------------------------------------------
+// 5. Schema v5 多级索引方法同样不接受跨实体/跨命名空间字段
+// ---------------------------------------------------------------------------
+
+// @ts-expect-error listDirectory 不接受任何参数
+void handleA.listDirectory(entityIdB);
+
+// @ts-expect-error readDetails 不接受 entityId 字段
+void handleA.readDetails({ ids: ['f1'], entityId: entityIdB });
+
+// @ts-expect-error readDetails 不接受 ownerId 字段
+void handleA.readDetails({ ids: ['f1'], ownerId: entityIdB });
+
+// @ts-expect-error readDetails 不接受 namespace 字段
+void handleA.readDetails({ ids: ['f1'], namespace: entityIdB });
+
+// @ts-expect-error upsertDigest 不接受 entityId 字段
+void handleA.upsertDigest({ digestId: 'd1', topic: 'story', title: 't', summary: 's', kind: 'topic', entityId: entityIdB });
+
+// @ts-expect-error upsertDigest 不接受 namespace 字段
+void handleA.upsertDigest({ digestId: 'd1', topic: 'story', title: 't', summary: 's', kind: 'topic', namespace: entityIdB });

@@ -25,6 +25,7 @@ import {
   type PlayOffer,
   type PlaySituation,
 } from '@wisp/play-api';
+import { formatPromptTurnTime } from '../../loop/prompt-assembler.js';
 import type { ActionLogStore } from '../../play/action-log-store.js';
 import type { PlayAutonomyScheduler } from '../../play/autonomy-scheduler.js';
 import { DEFAULT_USERNAME_RULE_HINT, type PlayBroker } from '../../play/broker.js';
@@ -35,6 +36,7 @@ import {
   isPlayGoalStale,
   type PlayGoalStore,
 } from '../../play/goal-store.js';
+import type { WorldBoardStore } from '../../play/world-board.js';
 import type { WorldNotesStore } from '../../play/world-notes.js';
 import type { GameAdapterRegistry } from './adapter-registry.js';
 import {
@@ -43,16 +45,18 @@ import {
   resolveActivePlaybook,
 } from './playbook.js';
 
-export const PLAY_SITUATION_CONTEXT_NAME = 'play-situation';
-export const PLAY_SITUATION_CONTEXT_ORDER = 30;
-export const PLAY_GOAL_CONTEXT_NAME = 'play-goal';
-export const PLAY_GOAL_CONTEXT_ORDER = 31;
 export const PLAY_PLAYBOOK_INDEX_CONTEXT_NAME = 'play-playbook-index';
-export const PLAY_PLAYBOOK_INDEX_CONTEXT_ORDER = 32;
-export const PLAY_ACTION_RECENT_CONTEXT_NAME = 'play-action-recent';
-export const PLAY_ACTION_RECENT_CONTEXT_ORDER = 38;
+export const PLAY_PLAYBOOK_INDEX_CONTEXT_ORDER = 22;
+export const PLAY_GOAL_CONTEXT_NAME = 'play-goal';
+export const PLAY_GOAL_CONTEXT_ORDER = 26;
+export const PLAY_WORLD_BOARD_CONTEXT_NAME = 'play-world-board';
+export const PLAY_WORLD_BOARD_CONTEXT_ORDER = 28;
+export const PLAY_SITUATION_CONTEXT_NAME = 'play-situation';
+export const PLAY_SITUATION_CONTEXT_ORDER = 36;
 export const PLAY_AUTONOMY_GUIDANCE_CONTEXT_NAME = 'play-autonomy-guidance';
-export const PLAY_AUTONOMY_GUIDANCE_CONTEXT_ORDER = 39;
+export const PLAY_AUTONOMY_GUIDANCE_CONTEXT_ORDER = 40;
+export const PLAY_ACTION_RECENT_CONTEXT_NAME = 'play-action-recent';
+export const PLAY_ACTION_RECENT_CONTEXT_ORDER = 44;
 
 function describeBlockedReason(reason: PlayBlockedReason | null): string {
   switch (reason) {
@@ -114,7 +118,17 @@ export function renderPlaySituationContext(
     if (typeof speechToolName === 'string' && speechToolName.trim() !== '') {
       const tool = speechToolName.trim();
       lines.push(
-        `（当前游戏发言工具为 ${tool}：游戏内回复或主动报信请调 ${tool}，桌面私聊回复请调 ui_say；普通文本仅作内部思考，不会发往任何渠道。）`,
+        `（当前游戏发言工具为 ${tool}：游戏内回应/报信调 ${tool}，非对你说且不插嘴调 stay_silent；桌面私聊调 ui_say；普通文本仅作内部思考。）`,
+      );
+    }
+    lines.push(
+      '（现实与虚拟世界边界：游戏世界是独立的虚拟空间；不管现实中是深夜、用户在忙还是已经去休息，你在游戏里自由探索、行动、折腾或和同伴在游戏公屏聊天，都完全吵不到现实中的用户。只需照常尊重用户既有资产；想找用户说话或留话也可以放心用桌面私聊 ui_say，不会吵醒或打扰他，如果他长时间没回复，多半是在忙、不在电脑前或睡着了。）',
+    );
+    const selfHere = situation.offers.some((o) => o.selfIsHere);
+    const userAlsoHere = situation.offers.some((o) => o.selfIsHere && o.userIsHere);
+    if (selfHere && !userAlsoHere) {
+      lines.push(
+        '（用户当前不在游戏内：不必干等，也不用因为用户可能在休息就放轻动作或干坐着守屋；需要等用户确认的事可记到心愿板或世界笔记里，别把「等用户回来或醒来」设成卡住自己的活跃目标。这段自由时间可以尽情发散想象、翻翻 play_consult_playbook 找新鲜玩法和同伴一起折腾，不必反复死磕同一种日常杂活；玩够了也可以主动调用 play_leave_world 回桌面或群聊。）',
       );
     }
   } else {
@@ -162,6 +176,9 @@ export function registerPlayPromptContext(
       trigger: TriggerEnvelope,
       renderCtx?: { readonly absorbedTriggers?: readonly TriggerEnvelope[] },
     ): Promise<string | null> {
+      if (trigger.meta['channel'] === 'group') {
+        return null;
+      }
       const situation = await broker.situationOf(scope.entityId);
       if (situation.current === null && situation.offers.length === 0) {
         return null;
@@ -233,12 +250,17 @@ export function renderRecentActionContext(
   failureStreaks: readonly PlayActionFailureStreak[] = [],
 ): string | null {
   if (entries.length === 0) return null;
+  const refYear =
+    Number.isFinite(refMs) && refMs >= 946_684_800_000
+      ? new Date(refMs).getFullYear()
+      : undefined;
   const lines = ['[近期游玩行动记录]（回答用户或回顾刚才行动时可优先参考；翻更早记录请调 play_read_action_log）'];
   for (const entry of entries) {
     const countText = entry.count > 1 ? ` ×${String(entry.count)}` : '';
-    const ago = formatActionAgo(entry.lastAtMs, refMs);
+    const absTime = formatPromptTurnTime(entry.lastAtMs, refYear);
+    const timeLabel = absTime !== '' ? absTime : formatActionAgo(entry.lastAtMs, refMs);
     lines.push(
-      `- #${String(entry.seq)} (${ago}) [${entry.activityName}] ${entry.summary}${countText}（${entry.outcome}）`,
+      `- #${String(entry.seq)} (${timeLabel}) [${entry.activityName}] ${entry.summary}${countText}（${entry.outcome}）`,
     );
   }
   lines.push(`当前最新行动序号：${String(latestSeq)}`);
@@ -382,6 +404,7 @@ export interface RegisterPlayAutonomyContextDeps {
   readonly autonomyScheduler: PlayAutonomyScheduler;
   readonly goals?: PlayGoalStore;
   readonly worldNotesStore?: WorldNotesStore | null;
+  readonly worldBoardStore?: WorldBoardStore | null;
   readonly now?: () => number;
   readonly isPlayerTrigger?: (pluginId: string, trigger: TriggerEnvelope) => boolean;
   readonly playbookIndexTimeoutMs?: number;
@@ -441,6 +464,32 @@ export function registerPlayAutonomyPromptContexts(
     },
   });
 
+  const disposeWorldBoard =
+    deps.worldBoardStore == null
+      ? () => {}
+      : ctx.prompts.context({
+          name: PLAY_WORLD_BOARD_CONTEXT_NAME,
+          order: PLAY_WORLD_BOARD_CONTEXT_ORDER,
+          loops: ['main'],
+          async render(
+            scope: EntityScope,
+            trigger: TriggerEnvelope,
+            renderCtx?: { readonly absorbedTriggers?: readonly TriggerEnvelope[] },
+          ): Promise<string | null> {
+            const active = resolveVerifiedActiveWorld(scope.entityId);
+            if (active === null) return null;
+            const isPeerTurn =
+              trigger.sourceKind === 'peer' ||
+              (renderCtx?.absorbedTriggers ?? []).some((t) => t.sourceKind === 'peer');
+            if (isPeerTurn) return null;
+            const store = deps.worldBoardStore!;
+            if (!store.hasCached(active.pluginId, active.worldKey)) {
+              await store.preload(active.pluginId, active.worldKey).catch(() => undefined);
+            }
+            return store.renderCachedSummary(active.pluginId, active.worldKey);
+          },
+        });
+
   const disposeActionRecent = ctx.prompts.context({
     name: PLAY_ACTION_RECENT_CONTEXT_NAME,
     order: PLAY_ACTION_RECENT_CONTEXT_ORDER,
@@ -487,6 +536,7 @@ export function registerPlayAutonomyPromptContexts(
           (t) =>
             t.sourceKind === 'ui-user' ||
             t.sourceKind === 'peer' ||
+            (t.sourceKind === 'external' && t.meta['isCompanion'] === true) ||
             deps.isPlayerTrigger?.(active.pluginId, t) === true,
         )
       ) {
@@ -539,6 +589,15 @@ export function registerPlayAutonomyPromptContexts(
           );
         }
       }
+      if (deps.worldBoardStore != null && (goal === null || isPlayGoalCompleted(goal))) {
+        const projectHint = deps.worldBoardStore.renderIdleProjectHint(
+          active.pluginId,
+          active.worldKey,
+        );
+        if (projectHint !== null) {
+          lines.push(projectHint);
+        }
+      }
       if (!helpGate.allowed) {
         lines.push(
           helpGate.reason === 'backoff'
@@ -547,7 +606,7 @@ export function registerPlayAutonomyPromptContexts(
         );
       } else {
         lines.push(
-          '当前为自主巡检节拍（玩家指令优先 player > self）：由你结合当前世界状态自行决定是否行动；静默结束请调用 stay_silent。',
+          '当前为自发念头时刻（用户指令优先 player > self）：顺着当前世界状态和自己的想法自行决定是否行动；闲着或同类日常重复太久时可以大胆发散、翻翻 play_consult_playbook 换点新鲜方向，也可以顺手推进一项远期企划的前置里程碑或在 play_world_board(kind="project") 立个长远企划慢慢攒，想保持安静就调用 stay_silent。',
         );
       }
       return lines.join('\n');
@@ -560,6 +619,7 @@ export function registerPlayAutonomyPromptContexts(
     disposed = true;
     disposeGuidance();
     disposeActionRecent();
+    disposeWorldBoard();
     disposePlaybook();
     disposeGoal();
   };

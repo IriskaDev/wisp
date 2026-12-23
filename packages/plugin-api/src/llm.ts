@@ -9,12 +9,15 @@ export interface Usage {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly meter: string;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
 }
 
 export interface ToolSchema {
   readonly name: string;
   readonly description: string;
   readonly parameters: JsonSchema;
+  readonly deferLoading?: boolean;
 }
 
 export interface ToolCall {
@@ -28,15 +31,54 @@ export interface ToolCall {
 
 export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'max';
 
+export type LlmImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+export interface LlmTextPart {
+  readonly type: 'text';
+  readonly text: string;
+}
+
+export interface LlmImagePart {
+  readonly type: 'image';
+  readonly mimeType: LlmImageMimeType;
+  /** Raw base64 payload (without `data:<mimeType>;base64,` prefix). */
+  readonly base64: string;
+  /** Optional readable description used in transcripts and text-only model downgrades. */
+  readonly altText?: string;
+  readonly detail?: 'low' | 'high' | 'auto';
+}
+
+export type LlmContentPart = LlmTextPart | LlmImagePart;
+
+/** Convert plain text or multimodal content parts into a log/transcript-safe text string. */
+export function llmContentToPlainText(content: string | readonly LlmContentPart[]): string {
+  if (typeof content === 'string') return content;
+  const parts: string[] = [];
+  for (const part of content) {
+    if (part.type === 'text') {
+      if (part.text !== '') parts.push(part.text);
+    } else {
+      parts.push(
+        part.altText !== undefined && part.altText !== ''
+          ? `[image: ${part.altText}]`
+          : `[image: ${part.mimeType}]`,
+      );
+    }
+  }
+  return parts.join('\n');
+}
+
 export type LlmMessage =
   | { readonly role: 'system'; readonly content: string }
-  | { readonly role: 'user'; readonly content: string }
+  | { readonly role: 'user'; readonly content: string | readonly LlmContentPart[] }
   | {
       readonly role: 'assistant';
       readonly content: string;
       readonly toolCalls?: readonly ToolCall[];
       /** Intra-turn reasoning trace passed back with tool calls only; never persisted to memory or replayed across turns. */
       readonly reasoning?: string;
+      /** Intra-turn cryptographic signature paired with Anthropic thinking blocks for replay. */
+      readonly reasoningSignature?: string;
     }
   | {
       readonly role: 'tool';
@@ -59,6 +101,18 @@ export type LlmCallPurpose =
   | 'reflection'
   | (string & {});
 
+export type LlmStreamDelta =
+  | { readonly kind: 'reasoning'; readonly text: string }
+  | { readonly kind: 'text'; readonly text: string }
+  | {
+      readonly kind: 'tool-call';
+      readonly index: number;
+      readonly callId?: string;
+      readonly name?: string;
+      readonly argsDelta?: string;
+    }
+  | { readonly kind: 'reset' };
+
 export interface GatewayRequest {
   readonly requestId: string;
   readonly providerId: string;
@@ -75,6 +129,11 @@ export interface GatewayRequest {
    * arrive. Long generations use it to prove they are not stalled.
    */
   readonly onActivity?: () => void;
+  /**
+   * Optional real-time incremental stream observer (reasoning / text / tool-call deltas).
+   * Strictly read-only telemetry; never alters billing, validation, or final GatewayResult.
+   */
+  readonly onDelta?: (delta: LlmStreamDelta) => void;
   /** Opaque caller session identity; never includes message text. */
   readonly sessionId?: string;
   /** Call site classification, see {@link LlmCallPurpose}. */
@@ -97,6 +156,7 @@ export interface GatewayResult {
    * It is NEVER replayed into `messages` / prompt assembly / memory.
    */
   readonly reasoning?: string | null;
+  readonly reasoningSignature?: string | null;
 }
 
 export interface LlmProtocolBuildInput {

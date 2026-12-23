@@ -263,13 +263,13 @@ await test('3. assemblePrompt 保持固定 8 段不变，且按 matchedMemories 
     files: {
       'IDENTITY.md': '你是测试伙伴。',
       'SPEECH_STYLE.md': '自然简洁。',
-      'CONDUCT.md': '保持真诚。',
+      'SAFETY.md': '保持真诚。',
       'RELATIONSHIPS.md': '初次相识。',
     },
     bytes: {
       'IDENTITY.md': 21,
       'SPEECH_STYLE.md': 15,
-      'CONDUCT.md': 15,
+      'SAFETY.md': 15,
       'RELATIONSHIPS.md': 15,
     },
     fingerprint: 'fp-test',

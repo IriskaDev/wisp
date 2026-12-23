@@ -36,6 +36,7 @@ import type {
   GatewayRegistry,
   GatewayResult,
   LlmMessage,
+  LlmStreamDelta,
   ReasoningEffort,
   StopReason,
   ToolCall,
@@ -137,6 +138,8 @@ export interface SubmitRequest {
    * 省略时按「未声明」处理，既有调用点行为不变。
    */
   readonly purpose?: LlmCallPurpose;
+  /** 可选实时流式增量观测回调（仅只读透传至网关，不影响计费与结算）。 */
+  readonly onDelta?: (delta: LlmStreamDelta) => void;
 }
 
 export interface ScheduledResult {
@@ -155,6 +158,7 @@ export interface ScheduledResult {
    * 不进账本，纯粹转交给上层决定是否落盘（见 `EntityLoopRunnerDeps.shouldCaptureReasoning`）。
    */
   readonly reasoning?: string | null;
+  readonly reasoningSignature?: string | null;
 }
 
 export interface RequestState {
@@ -1932,6 +1936,7 @@ export class GlobalScheduler {
           deadlineAt: gatewayDeadlineAt,
           signal: controller.signal,
           ...(idleTimeoutMs !== null ? { onActivity: armIdleTimer } : {}),
+          ...(request.onDelta !== undefined ? { onDelta: request.onDelta } : {}),
           // 会话标识只用实体 id：它是调度域里已有的不透明标识，不含任何
           // 消息正文；插件拿它派生稳定的追踪链，不会因此看到对话内容。
           sessionId: request.entityId,
@@ -1996,6 +2001,10 @@ export class GlobalScheduler {
         settledAtMs: this.ledgerNow(),
         ...(typeof gatewayResult.reasoning === 'string' && gatewayResult.reasoning !== ''
           ? { reasoning: gatewayResult.reasoning }
+          : {}),
+        ...(typeof gatewayResult.reasoningSignature === 'string' &&
+        gatewayResult.reasoningSignature !== ''
+          ? { reasoningSignature: gatewayResult.reasoningSignature }
           : {}),
       };
     } catch (err: unknown) {

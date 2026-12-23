@@ -14,6 +14,7 @@ import type { Usage } from '../kernel/quota-ledger.js';
 import type {
   GatewayRequest,
   LlmMessage,
+  LlmStreamDelta,
   ReasoningEffort,
   StopReason,
   ToolCall,
@@ -24,6 +25,7 @@ import { parseToolArguments } from './index.js';
 import {
   buildAnthropicBody,
   buildAnthropicHeaders,
+  createAnthropicStreamParser,
   deriveMessagesUrl,
   normalizeAnthropicStopReason,
   parseAnthropicStream,
@@ -74,12 +76,21 @@ export interface ProtocolParsedResult {
    * 非空时才出现在返回值里；空串省略。
    */
   readonly reasoning?: string | null;
+  /** 同回合 Anthropic thinking block 签名，仅用于透传回放。 */
+  readonly reasoningSignature?: string | null;
+}
+
+export interface IncrementalStreamParser {
+  push(chunk: string): void;
+  finish(): ProtocolParsedResult;
 }
 
 export interface LlmProtocolAdapter {
   readonly id: string;
   buildRequest(input: ProtocolBuildRequestInput): ProtocolHttpRequest;
   parseStream(raw: string, context?: ProtocolParseResponseInput): ProtocolParsedResult;
+  /** 可选增量流式解析器：边读 SSE 分片边触发 `onDelta`，结束时返回与 `parseStream` 同构的结果。 */
+  createStreamParser?(onDelta?: (delta: LlmStreamDelta) => void): IncrementalStreamParser;
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +128,24 @@ function serializeOpenAiToolCallArguments(tc: ToolCall): string {
   return JSON.stringify(tc.arguments);
 }
 
+function serializeOpenAiUserContent(
+  content: Extract<LlmMessage, { readonly role: 'user' }>['content'],
+): string | readonly Record<string, unknown>[] {
+  if (typeof content === 'string') return content;
+  return content.map((part) => {
+    if (part.type === 'text') {
+      return { type: 'text', text: part.text };
+    }
+    return {
+      type: 'image_url',
+      image_url: {
+        url: `data:${part.mimeType};base64,${part.base64}`,
+        ...(part.detail !== undefined ? { detail: part.detail } : {}),
+      },
+    };
+  });
+}
+
 function serializeOpenAiMessage(msg: LlmMessage): Record<string, unknown> {
   if (msg.role === 'tool') {
     return {
@@ -140,6 +169,12 @@ function serializeOpenAiMessage(msg: LlmMessage): Record<string, unknown> {
           arguments: serializeOpenAiToolCallArguments(tc),
         },
       })),
+    };
+  }
+  if (msg.role === 'user') {
+    return {
+      role: 'user',
+      content: serializeOpenAiUserContent(msg.content),
     };
   }
   return {
@@ -233,7 +268,9 @@ interface PendingOpenAiToolCall {
  * - 单个损坏 SSE 块跳过而不让整轮崩溃
  * - 流结束时逐条解析 `argsRaw`（空串视为 `{}`），非法 JSON 不抛异常而写入 `parseError` + `rawArguments`
  */
-export function parseSseChunks(raw: string): ProtocolParsedResult {
+export function createOpenAiStreamParser(
+  onDelta?: (delta: LlmStreamDelta) => void,
+): IncrementalStreamParser {
   let text = '';
   let usage: Usage | null = null;
   let finishReason: string | null = null;
@@ -243,21 +280,33 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
   let hasExplicitReasoningField = false;
   const toolCallMap = new Map<number, PendingOpenAiToolCall>();
   let lastUnindexedIdx: number | null = null;
+  let streamErrorResult: ProtocolParsedResult | null = null;
+  let lineBuffer = '';
 
-  for (const line of raw.split('\n')) {
+  const emitDelta = (delta: LlmStreamDelta): void => {
+    if (onDelta === undefined) return;
+    try {
+      onDelta(delta);
+    } catch {
+      /* 观测回调异常绝不破坏协议流解析 */
+    }
+  };
+
+  const processLine = (line: string): void => {
+    if (streamErrorResult !== null) return;
     const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
+    if (!trimmed.startsWith('data:')) return;
     const payload = trimmed.slice('data:'.length).trim();
-    if (payload === '' || payload === '[DONE]') continue;
+    if (payload === '' || payload === '[DONE]') return;
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(payload);
     } catch {
       // 单个坏块不该让整轮失败：跳过它，让其余内容继续累积
-      continue;
+      return;
     }
-    if (parsed === null || typeof parsed !== 'object') continue;
+    if (parsed === null || typeof parsed !== 'object') return;
 
     const chunk = parsed as {
       error?: unknown;
@@ -277,7 +326,13 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
         };
         finish_reason?: unknown;
       }[];
-      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null;
+      usage?: {
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        prompt_cache_hit_tokens?: unknown;
+        prompt_cache_miss_tokens?: unknown;
+        prompt_tokens_details?: { cached_tokens?: unknown } | null;
+      } | null;
     };
 
     // 流内错误（例如 HTTP 200 但 SSE 中途返回 {"error": ...}）：立即终止，避免提交半截正文。
@@ -295,7 +350,7 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
       } else {
         errorMsg = JSON.stringify(rawErr);
       }
-      return {
+      streamErrorResult = {
         text: '',
         toolCalls: [],
         stopReason: 'unknown',
@@ -305,11 +360,15 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
         // 把这段挂到异常上（否则 capturedReasoning 通道对 OpenAI 协议恒为死代码）。
         ...(reasoning === '' ? {} : { reasoning }),
       };
+      return;
     }
 
     const choice = chunk.choices?.[0];
     const deltaContent = choice?.delta?.content;
-    if (typeof deltaContent === 'string') text += deltaContent;
+    if (typeof deltaContent === 'string') {
+      text += deltaContent;
+      if (deltaContent !== '') emitDelta({ kind: 'text', text: deltaContent });
+    }
 
     // 原生推理字段：`reasoning_content` 优先，其次兼容代理用的 `reasoning`。
     const deltaReasoningContent = choice?.delta?.reasoning_content;
@@ -317,9 +376,11 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
     if (typeof deltaReasoningContent === 'string' && deltaReasoningContent !== '') {
       reasoning += deltaReasoningContent;
       hasExplicitReasoningField = true;
+      emitDelta({ kind: 'reasoning', text: deltaReasoningContent });
     } else if (typeof deltaReasoning === 'string' && deltaReasoning !== '') {
       reasoning += deltaReasoning;
       hasExplicitReasoningField = true;
+      emitDelta({ kind: 'reasoning', text: deltaReasoning });
     }
 
     const deltaToolCalls = choice?.delta?.tool_calls;
@@ -367,6 +428,8 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
           acc.id = tcId;
         }
         const fn = tc.function;
+        let emittedName: string | undefined;
+        let emittedArgsDelta: string | undefined;
         if (fn !== undefined && fn !== null && typeof fn === 'object') {
           if (typeof fn.name === 'string' && fn.name !== '') {
             if (acc.name === '') {
@@ -374,10 +437,21 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
             } else if (fn.name !== acc.name) {
               acc.name += fn.name;
             }
+            emittedName = acc.name;
           }
           if (typeof fn.arguments === 'string') {
             acc.argsRaw += fn.arguments;
+            if (fn.arguments !== '') emittedArgsDelta = fn.arguments;
           }
+        }
+        if (tcId !== '' || emittedName !== undefined || emittedArgsDelta !== undefined) {
+          emitDelta({
+            kind: 'tool-call',
+            index: idx,
+            ...(acc.id !== '' ? { callId: acc.id } : {}),
+            ...(acc.name !== '' ? { name: acc.name } : {}),
+            ...(emittedArgsDelta !== undefined ? { argsDelta: emittedArgsDelta } : {}),
+          });
         }
       }
     }
@@ -394,39 +468,87 @@ export function parseSseChunks(raw: string): ProtocolParsedResult {
       const inTok = usageChunk.prompt_tokens;
       const outTok = usageChunk.completion_tokens;
       if (typeof inTok === 'number' && typeof outTok === 'number') {
-        usage = { inputTokens: inTok, outputTokens: outTok, meter: REAL_METER };
+        const rawCacheHit =
+          typeof usageChunk.prompt_cache_hit_tokens === 'number' &&
+          Number.isInteger(usageChunk.prompt_cache_hit_tokens) &&
+          usageChunk.prompt_cache_hit_tokens >= 0
+            ? usageChunk.prompt_cache_hit_tokens
+            : typeof usageChunk.prompt_tokens_details?.cached_tokens === 'number' &&
+                Number.isInteger(usageChunk.prompt_tokens_details.cached_tokens) &&
+                usageChunk.prompt_tokens_details.cached_tokens >= 0
+              ? usageChunk.prompt_tokens_details.cached_tokens
+              : undefined;
+        const rawCacheMiss =
+          typeof usageChunk.prompt_cache_miss_tokens === 'number' &&
+          Number.isInteger(usageChunk.prompt_cache_miss_tokens) &&
+          usageChunk.prompt_cache_miss_tokens >= 0
+            ? usageChunk.prompt_cache_miss_tokens
+            : undefined;
+        usage = {
+          inputTokens: inTok,
+          outputTokens: outTok,
+          meter: REAL_METER,
+          ...(rawCacheHit !== undefined ? { cacheReadTokens: rawCacheHit } : {}),
+          ...(rawCacheMiss !== undefined ? { cacheWriteTokens: rawCacheMiss } : {}),
+        };
       }
     }
-  }
-
-  const toolCalls: ToolCall[] = [];
-  const ordered = [...toolCallMap.entries()].sort((a, b) => a[0] - b[0]);
-  for (const [idx, acc] of ordered) {
-    const parsedArgs = parseToolArguments(acc.argsRaw);
-    toolCalls.push({
-      callId: acc.id !== '' ? acc.id : `call_${idx}`,
-      name: acc.name,
-      arguments: parsedArgs.arguments,
-      ...(parsedArgs.parseError === undefined ? {} : { parseError: parsedArgs.parseError }),
-      ...(parsedArgs.rawArguments === undefined ? {} : { rawArguments: parsedArgs.rawArguments }),
-    });
-  }
-
-  const stopReason = normalizeOpenAiFinishReason(finishReason, toolCalls.length > 0);
-
-  // 内联 `<think>` 兜底：**仅**在完全没有显式推理字段且还没累到任何推理文本时启用。
-  // 只读提取 —— `text` 原样返回，绝不剥离标签（下游文本解析与空响应判据都依赖它）。
-  if (!hasExplicitReasoningField && reasoning === '') {
-    reasoning = extractInlineThinkBlocks(text);
-  }
+  };
 
   return {
-    text,
-    toolCalls,
-    stopReason,
-    usage,
-    ...(reasoning === '' ? {} : { reasoning }),
+    push(chunk: string): void {
+      if (chunk === '' || streamErrorResult !== null) return;
+      lineBuffer += chunk;
+      const lines = lineBuffer.split('\n');
+      lineBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+        if (streamErrorResult !== null) break;
+      }
+    },
+    finish(): ProtocolParsedResult {
+      if (streamErrorResult === null && lineBuffer !== '') {
+        processLine(lineBuffer);
+        lineBuffer = '';
+      }
+      if (streamErrorResult !== null) return streamErrorResult;
+
+      const toolCalls: ToolCall[] = [];
+      const ordered = [...toolCallMap.entries()].sort((a, b) => a[0] - b[0]);
+      for (const [idx, acc] of ordered) {
+        const parsedArgs = parseToolArguments(acc.argsRaw);
+        toolCalls.push({
+          callId: acc.id !== '' ? acc.id : `call_${idx}`,
+          name: acc.name,
+          arguments: parsedArgs.arguments,
+          ...(parsedArgs.parseError === undefined ? {} : { parseError: parsedArgs.parseError }),
+          ...(parsedArgs.rawArguments === undefined ? {} : { rawArguments: parsedArgs.rawArguments }),
+        });
+      }
+
+      const stopReason = normalizeOpenAiFinishReason(finishReason, toolCalls.length > 0);
+
+      // 内联 `<think>` 兜底：**仅**在完全没有显式推理字段且还没累到任何推理文本时启用。
+      // 只读提取 —— `text` 原样返回，绝不剥离标签（下游文本解析与空响应判据都依赖它）。
+      if (!hasExplicitReasoningField && reasoning === '') {
+        reasoning = extractInlineThinkBlocks(text);
+      }
+
+      return {
+        text,
+        toolCalls,
+        stopReason,
+        usage,
+        ...(reasoning === '' ? {} : { reasoning }),
+      };
+    },
   };
+}
+
+export function parseSseChunks(raw: string): ProtocolParsedResult {
+  const parser = createOpenAiStreamParser();
+  parser.push(raw);
+  return parser.finish();
 }
 
 /**
@@ -476,6 +598,9 @@ export const openAiCompatibleAdapter: LlmProtocolAdapter = {
   parseStream(raw) {
     return parseSseChunks(raw);
   },
+  createStreamParser(onDelta) {
+    return createOpenAiStreamParser(onDelta);
+  },
 };
 
 export const anthropicMessagesAdapter: LlmProtocolAdapter = {
@@ -487,6 +612,7 @@ export const anthropicMessagesAdapter: LlmProtocolAdapter = {
       headers: buildAnthropicHeaders(apiKey),
       body: buildAnthropicBody({
         modelId: request.modelId,
+        baseUrl,
         messages: request.messages,
         maxOutputTokens: request.maxOutputTokens,
         ...(request.reasoningEffort === undefined
@@ -506,6 +632,31 @@ export const anthropicMessagesAdapter: LlmProtocolAdapter = {
       usage: parsed.usage,
       errorMessage: parsed.errorMessage,
       ...(parsed.reasoning === undefined ? {} : { reasoning: parsed.reasoning }),
+      ...(parsed.reasoningSignature === undefined
+        ? {}
+        : { reasoningSignature: parsed.reasoningSignature }),
+    };
+  },
+  createStreamParser(onDelta) {
+    const inner = createAnthropicStreamParser(onDelta);
+    return {
+      push(chunk: string): void {
+        inner.push(chunk);
+      },
+      finish(): ProtocolParsedResult {
+        const parsed = inner.finish();
+        return {
+          text: parsed.text,
+          toolCalls: parsed.toolCalls,
+          stopReason: normalizeAnthropicStopReason(parsed.stopReason, parsed.toolCalls.length > 0),
+          usage: parsed.usage,
+          errorMessage: parsed.errorMessage,
+          ...(parsed.reasoning === undefined ? {} : { reasoning: parsed.reasoning }),
+          ...(parsed.reasoningSignature === undefined
+            ? {}
+            : { reasoningSignature: parsed.reasoningSignature }),
+        };
+      },
     };
   },
 };

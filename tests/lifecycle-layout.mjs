@@ -74,7 +74,7 @@ console.log('=== 1. 数据目录完整树 ===');
     check('entities/<uuid>/ 已创建', await exists(entityDir));
     check('entity.json 存在', await exists(join(entityDir, 'entity.json')));
     check('persona/ 存在', await exists(join(entityDir, 'persona')));
-    for (const f of ['IDENTITY.md', 'CONDUCT.md', 'SPEECH_STYLE.md', 'RELATIONSHIPS.md']) {
+    for (const f of ['IDENTITY.md', 'SAFETY.md', 'SPEECH_STYLE.md', 'RELATIONSHIPS.md']) {
       check(`persona/${f} 存在`, await exists(join(entityDir, 'persona', f)));
     }
     check('memory.db 存在', await exists(join(entityDir, 'memory.db')));
@@ -222,7 +222,7 @@ console.log('\n=== 2. 启动失败反序清理 ===');
   await k1.stop();
 
   const { unlink } = await import('node:fs/promises');
-  await unlink(join(dataDir, 'entities', created.id, 'persona', 'CONDUCT.md'));
+  await unlink(join(dataDir, 'entities', created.id, 'persona', 'SAFETY.md'));
 
   const k2 = new Kernel({ dataDir, testMode: true });
   let err = null;

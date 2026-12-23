@@ -173,6 +173,9 @@ export interface MemoryFactView {
   readonly createdAtMs: number;
   readonly status: string;
   readonly trustKind: string;
+  readonly topic?: string;
+  readonly title?: string;
+  readonly tags?: readonly string[];
 }
 
 export interface MemoryEpisodeView {
@@ -184,6 +187,71 @@ export interface MemoryEpisodeView {
   readonly emotionTag: string | null;
   readonly createdAtMs: number;
   readonly status: string;
+  readonly topic?: string;
+  readonly title?: string;
+  readonly tags?: readonly string[];
+}
+
+export type MemoryDigestKind = 'archive' | 'topic' | 'period';
+
+export interface MemoryDigestView {
+  readonly digestId: string;
+  readonly topic: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly kind: MemoryDigestKind;
+  readonly itemCount: number;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly status: string;
+}
+
+export interface MemoryDirectoryEntryView {
+  readonly topic: string;
+  readonly count: number;
+  readonly factCount: number;
+  readonly episodeCount: number;
+  readonly digestCount: number;
+  readonly latestAtMs: number;
+  readonly sampleTitles: readonly string[];
+}
+
+export type MemoryRetrievalMode = 'hybrid' | 'fts' | 'vector' | 'like';
+
+export interface MemoryDetailSourceEventView {
+  readonly eventId: string;
+  readonly sourceKind: string;
+  readonly createdAtMs: number;
+  readonly excerpt: string;
+}
+
+export type MemoryDetailItemView =
+  | {
+      readonly kind: 'fact';
+      readonly id: string;
+      readonly fact: MemoryFactView;
+      readonly sourceEvents?: readonly MemoryDetailSourceEventView[];
+    }
+  | {
+      readonly kind: 'episode';
+      readonly id: string;
+      readonly episode: MemoryEpisodeView;
+      readonly sourceEvents?: readonly MemoryDetailSourceEventView[];
+    }
+  | {
+      readonly kind: 'digest';
+      readonly id: string;
+      readonly digest: MemoryDigestView;
+    };
+
+export interface MemoryReadDetailsInputView {
+  readonly ids: readonly string[];
+  readonly includeSourceEvents?: boolean;
+}
+
+export interface MemoryReadDetailsResultView {
+  readonly items: readonly MemoryDetailItemView[];
+  readonly missingIds: readonly string[];
 }
 
 export interface MemoryProfileItemView {
@@ -207,12 +275,17 @@ export interface MemoryRecallInputView {
   readonly maxEpisodes?: number;
   readonly recentEpisodeWindowMs?: number;
   readonly maxProfileItems?: number;
+  readonly topicPrefix?: string;
+  readonly maxDigests?: number;
 }
 
 export interface MemoryRecallResultView {
   readonly profile: readonly MemoryProfileItemView[];
   readonly recentEpisodes: readonly MemoryEpisodeView[];
   readonly matchedMemories: readonly MatchedMemoryItemView[];
+  readonly directory?: readonly MemoryDirectoryEntryView[];
+  readonly digests?: readonly MemoryDigestView[];
+  readonly retrievalMode?: MemoryRetrievalMode;
 }
 
 export interface MemoryOwnerInspectionView {
@@ -223,6 +296,7 @@ export interface MemoryOwnerInspectionView {
   readonly ownerInDb: string;
   readonly fts5Enabled?: boolean;
   readonly ftsCount?: number;
+  readonly embeddingsCount?: number;
   readonly counts: Readonly<Record<string, number>>;
 }
 
@@ -255,6 +329,9 @@ export type MemoryAppendInput =
       readonly sourceActorId: string;
       readonly createdAtMs: number;
       readonly trustKind: MemoryTrustKind;
+      readonly topic?: string;
+      readonly title?: string;
+      readonly tags?: readonly string[];
     }
   | {
       readonly kind: 'episode';
@@ -265,6 +342,9 @@ export type MemoryAppendInput =
       readonly salienceCount: number;
       readonly emotionTag?: string | null;
       readonly createdAtMs: number;
+      readonly topic?: string;
+      readonly title?: string;
+      readonly tags?: readonly string[];
     }
   | {
       readonly kind: 'profile_upsert';
@@ -288,6 +368,8 @@ export interface MemoryHandleView {
   recall(input: MemoryRecallInputView): Promise<MemoryRecallResultView>;
   retract(factId: string): Promise<void>;
   inspect(): Promise<MemoryOwnerInspectionView>;
+  readDetails?(input: MemoryReadDetailsInputView): Promise<MemoryReadDetailsResultView>;
+  listDirectory?(): Promise<readonly MemoryDirectoryEntryView[]>;
   upsertReflectionExperiment?(
     input: ReflectionExperimentInput & { readonly nowMs?: number },
   ): Promise<ReflectionExperiment>;
@@ -351,7 +433,7 @@ export interface MemoryHandleView {
 
 export type PersonaFileName =
   | 'IDENTITY.md'
-  | 'CONDUCT.md'
+  | 'SAFETY.md'
   | 'SPEECH_STYLE.md'
   | 'RELATIONSHIPS.md';
 
@@ -376,6 +458,10 @@ export interface ModelParamsView {
   readonly contextWindowTokens: number | null;
   readonly timeoutMs: number;
   readonly reasoningEffort?: ReasoningEffort | null;
+  readonly reasoningEffortWorld?: ReasoningEffort | null;
+  readonly reasoningEffortQuick?: ReasoningEffort | null;
+  readonly reasoningEffortReflection?: ReasoningEffort | null;
+  readonly reasoningEffortDistill?: ReasoningEffort | null;
 }
 
 export interface EntityFlagsView {

@@ -129,6 +129,18 @@
       purge(entityId) {
         return window.wisp.entities.purge(entityId);
       },
+      listAvatars() {
+        if (!window.wisp || !window.wisp.entities || typeof window.wisp.entities.listAvatars !== 'function') {
+          return Promise.resolve({ ok: true, value: { avatars: {} } });
+        }
+        return window.wisp.entities.listAvatars();
+      },
+      pickAvatar(entityId) {
+        return window.wisp.entities.pickAvatar(entityId);
+      },
+      setAvatar(entityId, bytes) {
+        return window.wisp.entities.setAvatar(entityId, bytes);
+      },
     },
 
     // ---- 对话 ----
@@ -149,6 +161,84 @@
       memoryFilter(entityId, query) {
         return window.wisp.chat.memoryFilter(entityId, query);
       },
+      recentTraces(entityId, limit) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.recentTraces !== 'function') {
+          return Promise.resolve({ ok: true, value: { entityId: String(entityId || ''), turns: [] } });
+        }
+        return window.wisp.chat.recentTraces(entityId, limit);
+      },
+      onTrace(callback) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.onTrace !== 'function') {
+          return function () {};
+        }
+        return window.wisp.chat.onTrace(callback);
+      },
+      groupList() {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupList !== 'function') {
+          return Promise.resolve({ ok: true, value: { rooms: [] } });
+        }
+        return window.wisp.chat.groupList();
+      },
+      groupCreate(input) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupCreate !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '群聊暂不可用' } });
+        }
+        return window.wisp.chat.groupCreate(input);
+      },
+      groupUpdate(input) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupUpdate !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '群聊暂不可用' } });
+        }
+        return window.wisp.chat.groupUpdate(input);
+      },
+      groupDelete(groupId) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupDelete !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '群聊暂不可用' } });
+        }
+        return window.wisp.chat.groupDelete(groupId);
+      },
+      groupMessages(groupId, limit) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupMessages !== 'function') {
+          return Promise.resolve({ ok: true, value: { groupId: String(groupId || ''), messages: [] } });
+        }
+        return window.wisp.chat.groupMessages(groupId, limit);
+      },
+      groupSay(groupId, text) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupSay !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '群聊暂不可用' } });
+        }
+        return window.wisp.chat.groupSay(groupId, text);
+      },
+      groupNudge(groupId, hint) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.groupNudge !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '群聊暂不可用' } });
+        }
+        return window.wisp.chat.groupNudge(groupId, hint);
+      },
+      onGroupEvent(callback) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.onGroupEvent !== 'function') {
+          return function () {};
+        }
+        return window.wisp.chat.onGroupEvent(callback);
+      },
+      autonomyGet(entityId) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.autonomyGet !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '自主活动配置暂不可用' } });
+        }
+        return window.wisp.chat.autonomyGet(entityId);
+      },
+      autonomySet(input) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.autonomySet !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '自主活动配置暂不可用' } });
+        }
+        return window.wisp.chat.autonomySet(input);
+      },
+      autonomyTrigger(entityId) {
+        if (!window.wisp || !window.wisp.chat || typeof window.wisp.chat.autonomyTrigger !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '自主活动暂不可用' } });
+        }
+        return window.wisp.chat.autonomyTrigger(entityId);
+      },
     },
     // ---- 桌面状态 ----
     desktop: {
@@ -168,6 +258,18 @@
        */
       setTitlebarTheme(theme) {
         return window.wisp.desktop.setTitlebarTheme(theme);
+      },
+      openMindWindow(entityId) {
+        if (!window.wisp || !window.wisp.desktop || typeof window.wisp.desktop.openMindWindow !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '独立小窗不可用' } });
+        }
+        return window.wisp.desktop.openMindWindow(entityId);
+      },
+      setWindowPin(pinned) {
+        if (!window.wisp || !window.wisp.desktop || typeof window.wisp.desktop.setWindowPin !== 'function') {
+          return Promise.resolve({ ok: false, error: { code: 'DESKTOP_UNAVAILABLE', message: '置顶切换不可用' } });
+        }
+        return window.wisp.desktop.setWindowPin(pinned);
       },
     },
 
@@ -215,6 +317,9 @@
       },
       status(entityId) {
         return window.wisp.play.status(entityId);
+      },
+      join(entityId, pluginId) {
+        return window.wisp.play.join(entityId, pluginId);
       },
       leave(entityId, reason) {
         return window.wisp.play.leave(entityId, reason);
@@ -282,6 +387,10 @@
     entities: [],
     /** 当前选中的实体 id */
     selectedEntityId: null,
+    /** 群聊列表 */
+    groups: [],
+    /** 当前选中的群聊 id */
+    selectedGroupId: null,
     /** 可加入的游戏插件 */
     playPlugins: [],
     /** 已安装的外部插件列表 */
@@ -298,9 +407,31 @@
     theme: 'light',
     /** 当前视图 */
     view: 'companions',
+    /** 自定义头像/色盘变更版本号，供列表、对话与控制台同步重绘 */
+    avatarRevision: 0,
   });
 
   wisp.store = store;
+
+  const groupEventListeners = new Set();
+  wisp.groupEvents = {
+    subscribe(fn) {
+      if (typeof fn !== 'function') return function () {};
+      groupEventListeners.add(fn);
+      return function () {
+        groupEventListeners.delete(fn);
+      };
+    },
+    emit(ev) {
+      for (const fn of groupEventListeners) {
+        try {
+          fn(ev);
+        } catch {
+          /* 单个监听异常不影响其它订阅方 */
+        }
+      }
+    },
+  };
 
   // =========================================================================
   // 第三部分：视图注册与路由
@@ -570,10 +701,21 @@
     const base = VIEW_LABELS[view] || VIEW_LABELS.companions;
     let text = base;
     if (view === 'companions') {
-      const selectedId = store.get('selectedEntityId');
-      if (typeof selectedId === 'string' && selectedId !== '') {
-        const name = entityDisplayName(selectedId, store.get('entities'));
-        if (name !== null) text = base + ' · ' + name;
+      const selectedGroupId = store.get('selectedGroupId');
+      if (typeof selectedGroupId === 'string' && selectedGroupId !== '') {
+        const groups = store.get('groups');
+        if (Array.isArray(groups)) {
+          const hit = groups.find(function (g) { return g && g.id === selectedGroupId; });
+          if (hit && typeof hit.name === 'string' && hit.name !== '') {
+            text = base + ' · ' + hit.name;
+          }
+        }
+      } else {
+        const selectedId = store.get('selectedEntityId');
+        if (typeof selectedId === 'string' && selectedId !== '') {
+          const name = entityDisplayName(selectedId, store.get('entities'));
+          if (name !== null) text = base + ' · ' + name;
+        }
       }
     }
     node.textContent = text;
@@ -954,6 +1096,175 @@
     }
   }
 
+  /** 独立置顶思绪监视小窗（`#mind-popout`）的轻量启动器。 */
+  async function bootstrapMindPopout(rawHash) {
+    if (document.body) document.body.classList.add('is-mind-popout');
+    const shell = wisp.maybeById('mind-popout-shell');
+    if (shell) shell.classList.remove('is-hidden');
+    const crumb = wisp.maybeById('titlebar-crumb');
+    if (crumb) crumb.textContent = '思绪监视';
+
+    const initialEncoded =
+      rawHash.indexOf('#mind-popout:') === 0 ? rawHash.slice('#mind-popout:'.length) : '';
+    let selectedId = '';
+    if (initialEncoded) {
+      try {
+        selectedId = decodeURIComponent(initialEncoded);
+      } catch {
+        selectedId = initialEncoded;
+      }
+    }
+    let trackFilter = 'all';
+    let pinned = false;
+    let renderScheduled = false;
+    let tickTimer = null;
+
+    const selectNode = wisp.maybeById('popout-entity-select');
+    const feedNode = wisp.maybeById('popout-mind-feed');
+    const filtersNode = wisp.maybeById('popout-mind-filters');
+    const pinBtn = wisp.maybeById('popout-pin-btn');
+    const pinText = wisp.maybeById('popout-pin-text');
+    const refreshBtn = wisp.maybeById('popout-mind-refresh');
+
+    function syncPinUi() {
+      if (pinBtn) pinBtn.classList.toggle('is-pinned', pinned);
+      if (pinText) pinText.textContent = pinned ? '已置顶' : '置顶';
+    }
+
+    function renderPopout() {
+      if (!wisp.mindTrace || !feedNode) return;
+      const prevTop = feedNode.scrollTop;
+      const summary = wisp.mindTrace.renderMindFeed(feedNode, selectedId, trackFilter);
+      feedNode.scrollTop = prevTop;
+
+      if (filtersNode) {
+        const buttons = filtersNode.querySelectorAll('.mind-filter-btn');
+        for (const btn of buttons) {
+          const track = btn.getAttribute('data-track') || 'all';
+          btn.classList.toggle('is-active', track === trackFilter);
+          const live =
+            track === 'all' ? summary.runningTotal > 0 : (summary.runningByTrack[track] || 0) > 0;
+          btn.classList.toggle('has-live', live);
+        }
+      }
+
+      if (summary.runningTotal > 0) {
+        if (tickTimer === null) {
+          tickTimer = setInterval(function () {
+            renderPopout();
+          }, 1000);
+        }
+      } else if (tickTimer !== null) {
+        clearInterval(tickTimer);
+        tickTimer = null;
+      }
+    }
+
+    function schedulePopoutRender() {
+      if (renderScheduled) return;
+      renderScheduled = true;
+      const run = function () {
+        renderScheduled = false;
+        renderPopout();
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else setTimeout(run, 16);
+    }
+
+    async function loadPopoutTraces(entityId) {
+      if (!entityId || !wisp.mindTrace) return;
+      try {
+        const res = wisp.unwrap(await api.chat.recentTraces(entityId, 80));
+        wisp.mindTrace.hydrate(entityId, res && Array.isArray(res.turns) ? res.turns : []);
+      } catch {
+        /* 保持已有内容 */
+      }
+      renderPopout();
+    }
+
+    async function loadPopoutEntities() {
+      if (!selectNode) return;
+      try {
+        const data = wisp.unwrap(await api.entities.list());
+        const list = (data && Array.isArray(data.entities) ? data.entities : []).filter(function (e) {
+          return e && e.status !== 'deleting';
+        });
+        wisp.clear(selectNode);
+        if (list.length === 0) {
+          const opt = wisp.el('option', null, '暂无伙伴');
+          opt.value = '';
+          selectNode.appendChild(opt);
+          selectedId = '';
+          renderPopout();
+          return;
+        }
+        let found = false;
+        for (const entity of list) {
+          const id = String(entity.entityId || entity.id || '');
+          const opt = wisp.el('option', null, String(entity.displayName || id));
+          opt.value = id;
+          selectNode.appendChild(opt);
+          if (id === selectedId) found = true;
+        }
+        if (!found) {
+          selectedId = String(list[0].entityId || list[0].id || '');
+        }
+        selectNode.value = selectedId;
+        await loadPopoutTraces(selectedId);
+      } catch {
+        renderPopout();
+      }
+    }
+
+    if (selectNode) {
+      selectNode.addEventListener('change', function () {
+        selectedId = String(selectNode.value || '');
+        void loadPopoutTraces(selectedId);
+      });
+    }
+    if (filtersNode) {
+      const buttons = filtersNode.querySelectorAll('.mind-filter-btn');
+      for (const btn of buttons) {
+        btn.addEventListener('click', function () {
+          trackFilter = btn.getAttribute('data-track') || 'all';
+          renderPopout();
+        });
+      }
+    }
+    if (pinBtn) {
+      pinBtn.addEventListener('click', async function () {
+        try {
+          const res = wisp.unwrap(await api.desktop.setWindowPin(!pinned));
+          pinned = Boolean(res && res.pinned);
+          syncPinUi();
+        } catch (err) {
+          wisp.toast('切换置顶失败：' + wisp.formatError(err), { kind: 'danger' });
+        }
+      });
+    }
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', function () {
+        void loadPopoutEntities();
+      });
+    }
+
+    if (wisp.mindTrace) {
+      wisp.mindTrace.onChange(function (changedEntityId) {
+        if (changedEntityId === selectedId) schedulePopoutRender();
+      });
+      wisp.mindTrace.onFocusEntity(function (entityId) {
+        if (!entityId) return;
+        selectedId = entityId;
+        if (selectNode) selectNode.value = entityId;
+        void loadPopoutTraces(entityId);
+      });
+    }
+
+    syncPinUi();
+    await refreshDesktopState();
+    await loadPopoutEntities();
+  }
+
   /** 启动。 */
   async function bootstrap() {
     applyPlatformClass();
@@ -966,6 +1277,8 @@
     // 顶栏订阅：只读 store，不碰任何 view-*.js（并发任务 owner 在那边）
     store.on('view', renderTitlebarCrumb);
     store.on('selectedEntityId', renderTitlebarCrumb);
+    store.on('selectedGroupId', renderTitlebarCrumb);
+    store.on('groups', renderTitlebarCrumb);
     // `entities` 同时影响面包屑（选中伙伴改名）与在玩胶囊（title 里的伙伴名）
     store.on('entities', function () {
       renderTitlebarCrumb();
@@ -1026,6 +1339,39 @@
       });
     } catch (err) {
       console.error('[app] 订阅状态失败', err);
+    }
+
+    // 全局订阅实时思绪流（主窗口与独立小窗共用同一份客户端内存缓存）
+    try {
+      api.chat.onTrace(function (traceEvent) {
+        if (wisp.mindTrace && typeof wisp.mindTrace.applyEvent === 'function') {
+          wisp.mindTrace.applyEvent(traceEvent);
+        }
+      });
+    } catch (err) {
+      console.error('[app] 订阅思绪流失败', err);
+    }
+
+    // 全局订阅群聊与主动私聊实时事件
+    try {
+      api.chat.onGroupEvent(function (groupEvent) {
+        if (wisp.groupEvents && typeof wisp.groupEvents.emit === 'function') {
+          wisp.groupEvents.emit(groupEvent);
+        }
+      });
+    } catch (err) {
+      console.error('[app] 订阅群聊事件失败', err);
+    }
+
+    // 独立思绪小窗模式（`#mind-popout` 或 `#mind-popout:<entityId>`）：
+    // 只挂载轻量思绪监视壳，不抢占主聊天布局与轮询。
+    const rawHash =
+      typeof global.location === 'object' && global.location && typeof global.location.hash === 'string'
+        ? global.location.hash
+        : '';
+    if (rawHash === '#mind-popout' || rawHash.indexOf('#mind-popout:') === 0) {
+      await bootstrapMindPopout(rawHash);
+      return;
     }
 
     await refreshDesktopState();

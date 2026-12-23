@@ -79,6 +79,11 @@ export class ControlApi {
     this.#kernel.faults.onCheckpoint((checkpoint) => {
       this.notify('test.checkpoint', checkpoint);
     });
+
+    // 实时思绪流：内核内存枢纽主动推给订阅的连接（已脱敏、有界截断、50ms 合帧）
+    this.#kernel.liveTrace.subscribe((event) => {
+      this.notify('trace.event', event);
+    });
   }
 
   /** 订阅通知（WS 层每条连接注册一个）。 */
@@ -311,7 +316,7 @@ export class ControlApi {
           // 四人格正文（设计要求可重查询）
           persona: {
             identity: reloaded.content.files['IDENTITY.md'],
-            conduct: reloaded.content.files['CONDUCT.md'],
+            conduct: reloaded.content.files['SAFETY.md'],
             speechStyle: reloaded.content.files['SPEECH_STYLE.md'],
             relationships: reloaded.content.files['RELATIONSHIPS.md'],
           },
@@ -400,6 +405,18 @@ export class ControlApi {
         // 控制面先选资源再调用 owner 句柄，不是给 Actor 加参数
         const turns = await rt.handle.readRecent(limit);
         return { entityId, limit, turns };
+      }
+
+      case 'chat.traces.recent': {
+        const entityId = parseEntityId(params['entityId']);
+        const limit = params['limit'] === undefined ? 80 : parseLimit(params['limit']);
+        // 确认实体存在且未彻底清除（归档中可读空列表或已有缓存）
+        const rt = this.#kernel.entityManager().get(entityId);
+        if (rt === undefined) {
+          throw new WispError('ENTITY_NOT_FOUND', `实体不存在：${entityId}`, { entityId });
+        }
+        const turns = this.#kernel.liveTrace.recentTurns(entityId, limit);
+        return { entityId, turns };
       }
 
       case 'memory.inspect': {

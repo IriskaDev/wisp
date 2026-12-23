@@ -613,6 +613,21 @@ await check('渲染层：发送中气泡追加在最末，视口滚到底部最�
   const nodes = chatTurnNodes(byId);
   const described = nodes.map(describeTurnNode);
   assert.strictEqual(
+    described.length,
+    8,
+    `6 条历史 + 1 条刚发出的乐观用户气泡 + 1 条思考中气泡 = 8 条，实际 ${described.length}`,
+  );
+  assert.strictEqual(
+    described[described.length - 2].isUser,
+    true,
+    '思考中气泡之前应立刻出现刚发出的用户气泡',
+  );
+  assert.strictEqual(
+    described[described.length - 2].text,
+    '再问一句',
+    '刚发出的用户消息必须立刻渲染，不能等到回复回来才出现',
+  );
+  assert.strictEqual(
     described[described.length - 1].isPending,
     true,
     '「思考中」气泡必须紧跟在最新消息之后（DOM 末位）',
@@ -629,6 +644,123 @@ await check('渲染层：发送中气泡追加在最末，视口滚到底部最�
   // 收尾，避免悬挂 promise 影响后续用例
   gate.resolve(ok({ state: 'started', started: true, queued: false }));
   await flushMicrotasks();
+});
+
+await check('渲染层：乐观用户消息在回复落盘后无缝去重替换，失败时回滚，切人与连发均不串台', async () => {
+  const baseTurns = [
+    { turnId: 't1', role: 'user', content: '早安', createdAtMs: 1000 },
+    { turnId: 't2', role: 'assistant', content: '早安主人', createdAtMs: 2000 },
+  ];
+  let currentTurnsA = [...baseTurns];
+  const gate1 = deferred();
+  let sayCount = 0;
+
+  const { sandbox, byId } = await bootRenderer({
+    recentView: { entityId: 'entity-a', turns: currentTurnsA },
+    recentViewFor: (entityId) => {
+      if (entityId === 'entity-a') return { entityId, turns: currentTurnsA };
+      return { entityId, turns: [] };
+    },
+    sayResult: () => {
+      sayCount += 1;
+      if (sayCount === 1) return gate1.promise;
+      if (sayCount === 2) return ok({ state: 'queued', started: false, queued: true });
+      return fail('LLM_TIMEOUT', '上游超时');
+    },
+    entityListFailsFirst: false,
+  });
+
+  await sandbox.__wisp.views.companions.select('entity-a');
+  await flushMicrotasks();
+
+  const form = byId.get('chat-form');
+  const input = byId.get('chat-input');
+
+  // 1) 发第一条：立刻看到用户气泡 + 思考中
+  input.value = '第一句追问';
+  form.dispatchEvent(new sandbox.Event('submit', { cancelable: true }));
+  await flushMicrotasks();
+
+  let described = chatTurnNodes(byId).map(describeTurnNode);
+  assert.deepStrictEqual(
+    described.map((d) => (d.isPending ? '<pending>' : d.text)),
+    ['早安', '早安主人', '第一句追问', '<pending>'],
+    '发第一条后应立刻渲染用户消息并跟上思考中',
+  );
+
+  // 2) 回复还没回来时，追发第二条（内核返回 queued: true）：两条乐观气泡按序保留且保持 pending
+  input.value = '第二句补充';
+  form.dispatchEvent(new sandbox.Event('submit', { cancelable: true }));
+  await flushMicrotasks();
+
+  described = chatTurnNodes(byId).map(describeTurnNode);
+  assert.deepStrictEqual(
+    described.map((d) => (d.isPending ? '<pending>' : d.text)),
+    ['早安', '早安主人', '第一句追问', '第二句补充', '<pending>'],
+    '连发入队时应按序显示两条乐观用户气泡并保持思考中',
+  );
+
+  // 3) 等待期间手动点刷新：内核尚未落盘，乐观气泡不得被刷没
+  byId.get('chat-refresh').dispatchEvent(new sandbox.Event('click', {}));
+  await flushMicrotasks();
+  described = chatTurnNodes(byId).map(describeTurnNode);
+  assert.deepStrictEqual(
+    described.map((d) => (d.isPending ? '<pending>' : d.text)),
+    ['早安', '早安主人', '第一句追问', '第二句补充', '<pending>'],
+    '在途期间手动刷新不得清空乐观用户气泡',
+  );
+
+  // 4) 切到实体 B 不应串入 A 的乐观气泡；切回实体 A 仍能看到 A 的在途消息与思考中
+  await sandbox.__wisp.views.companions.select('entity-b');
+  await flushMicrotasks();
+  const bText = chatTurnNodes(byId).map((n) => n.textContent).join('|');
+  assert.ok(!bText.includes('第一句追问'), '切到实体 B 不得显示 A 的乐观气泡');
+  assert.strictEqual(sandbox.__wisp.companionsState.pending, false, '实体 B 没有在途发送时 pending 应为 false');
+
+  await sandbox.__wisp.views.companions.select('entity-a');
+  await flushMicrotasks();
+  described = chatTurnNodes(byId).map(describeTurnNode);
+  assert.deepStrictEqual(
+    described.map((d) => (d.isPending ? '<pending>' : d.text)),
+    ['早安', '早安主人', '第一句追问', '第二句补充', '<pending>'],
+    '切回实体 A 后应继续展示仍在途的乐观消息与思考中',
+  );
+
+  // 5) 第一轮完成并落盘：无缝替换为权威记录，不出现重复气泡
+  currentTurnsA = [
+    ...baseTurns,
+    { turnId: 't3', role: 'user', content: '第一句追问', createdAtMs: 3000 },
+    { turnId: 't4', role: 'user', content: '第二句补充', createdAtMs: 3100 },
+    { turnId: 't5', role: 'assistant', content: '收到啦主人~', createdAtMs: 4000 },
+  ];
+  gate1.resolve(ok({ state: 'started', started: true, queued: false }));
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  described = chatTurnNodes(byId).map(describeTurnNode);
+  assert.deepStrictEqual(
+    described.map((d) => (d.isPending ? '<pending>' : d.text)),
+    ['早安', '早安主人', '第一句追问', '第二句补充', '收到啦主人~'],
+    '落盘拉回后乐观气泡应无缝去重替换，思考中应消失',
+  );
+  assert.strictEqual(sandbox.__wisp.companionsState.pending, false, '完成后 pending 应复位为 false');
+
+  // 6) 发送失败（第 3 次 sayResult 返回失败）：乐观气泡应回滚，并展示错误提示
+  input.value = '会失败的消息';
+  form.dispatchEvent(new sandbox.Event('submit', { cancelable: true }));
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  described = chatTurnNodes(byId).map(describeTurnNode);
+  assert.deepStrictEqual(
+    described.map((d) => (d.isPending ? '<pending>' : d.text)),
+    ['早安', '早安主人', '第一句追问', '第二句补充', '收到啦主人~'],
+    '发送失败后乐观气泡应回滚移除',
+  );
+  assert.ok(
+    byId.get('chat-message').textContent.includes('上游超时'),
+    `失败时应在 #chat-message 提示错误，实际 ${JSON.stringify(byId.get('chat-message').textContent)}`,
+  );
 });
 
 await check('渲染层：气泡 meta 的相对时间取自该条消息而非当前时刻', async () => {

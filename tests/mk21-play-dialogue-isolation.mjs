@@ -185,14 +185,14 @@ async function createIsolatedHarness() {
       persona: {
         files: {
           'IDENTITY.md': `我是${displayName}，负责测试双通道记忆隔离。`,
-          'CONDUCT.md': '如实区分桌面对话与世界内交互。',
+          'SAFETY.md': '如实区分桌面对话与世界内交互。',
           'SPEECH_STYLE.md': '自然简洁。',
           'RELATIONSHIPS.md': '用户是长期伙伴。',
         },
         fingerprint: `sha256:${'c'.repeat(64)}`,
         bytes: {
           'IDENTITY.md': 60,
-          'CONDUCT.md': 45,
+          'SAFETY.md': 45,
           'SPEECH_STYLE.md': 15,
           'RELATIONSHIPS.md': 30,
         },

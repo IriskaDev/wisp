@@ -329,6 +329,7 @@ await verify('K. 含多余关键字的 oneOf 分支不被当成下拉（避免�
 function buildCompanionsSandbox(entityConfigHandler, saveHandler, captured, beforeScripts) {
   const ids = {
     'insp-play-list': 'ul',
+    'insp-play-join': 'button',
     'insp-play-leave': 'button',
     'insp-play-refresh': 'button',
     'insp-play-configs': 'details',
@@ -974,6 +975,7 @@ await verify('Y. 宿主环境缺 setProperty 时不得拖垮整个 companions �
   // 而宽度调整本身只是装饰性能力。E11/E12 就是这么被带红的。
   const ids = {
     'insp-play-list': 'ul',
+    'insp-play-join': 'button',
     'insp-play-leave': 'button',
     'insp-play-refresh': 'button',
     'insp-play-configs': 'details',

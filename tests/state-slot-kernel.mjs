@@ -410,9 +410,9 @@ function makeFakeMemory(entityId) {
 
 function makeFakePersona(entityId) {
   return {
-    files: { 'IDENTITY.md': entityId, 'CONDUCT.md': 'ok', 'SPEECH_STYLE.md': 'ok', 'RELATIONSHIPS.md': 'ok' },
+    files: { 'IDENTITY.md': entityId, 'SAFETY.md': 'ok', 'SPEECH_STYLE.md': 'ok', 'RELATIONSHIPS.md': 'ok' },
     fingerprint: `fp-${entityId}`,
-    bytes: { 'IDENTITY.md': 4, 'CONDUCT.md': 2, 'SPEECH_STYLE.md': 2, 'RELATIONSHIPS.md': 2 },
+    bytes: { 'IDENTITY.md': 4, 'SAFETY.md': 2, 'SPEECH_STYLE.md': 2, 'RELATIONSHIPS.md': 2 },
   };
 }
 

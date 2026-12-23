@@ -86,7 +86,7 @@ export const DEFAULT_POLICY: SchedulerPolicy = {
   },
   entities: {},
   taskTypes: {
-    peer: { requestsPerHour: 12 },
+    peer: { requestsPerHour: 60 },
     idle: { requestsPerHour: 12 },
   },
   request: { maxInputTokens: null },

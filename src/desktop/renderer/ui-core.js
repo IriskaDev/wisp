@@ -109,6 +109,9 @@
     // path 已按空格分段：`U1` 会扫整页 outerHTML 的
     // /[A-Za-z0-9_-]{40,}/，一段连续超过 40 字符的路径会直接被判成泄漏。
     trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1 -13 M10 11v6 M14 11v6',
+    popout: 'M14 4 h6 v6 M20 4 l-9 9 M10 6 H5 v13 h13 v-5',
+    pin: 'M12 17 v5 M9 4 h6 l1 5 2 2 v2 H6 v-2 l2 -2 1 -5 z',
+    mind: 'M9 4 a4 4 0 0 0 -4 4 c0 1.4 .7 2.6 1.8 3.3 A3.5 3.5 0 0 0 8 18 h1 M15 4 a4 4 0 0 1 4 4 c0 1.4 -.7 2.6 -1.8 3.3 A3.5 3.5 0 0 1 16 18 h-1 M12 4 v16',
   };
 
   /**
@@ -491,6 +494,113 @@
 
   const AVATAR_KEY = 'wisp-avatar-colors';
   const AVATAR_SLOTS = 6;
+  const AVATAR_CANVAS_PX = { sm: 48, md: 72, lg: 96, xl: 128 };
+  /** 内存级自定义头像字节缓存（只存 Uint8Array，绝不写进 localStorage 或 DOM 属性）。 */
+  const avatarBytesMap = Object.create(null);
+  /** 同一份 PNG 字节的解码结果缓存，避免 40 条对话气泡重复解码。 */
+  const avatarDecodedCache = new WeakMap();
+  let avatarRevision = 0;
+
+  function bumpAvatarRevision() {
+    avatarRevision += 1;
+    if (wisp.store && typeof wisp.store.set === 'function') {
+      wisp.store.set('avatarRevision', avatarRevision);
+    }
+  }
+
+  function toAvatarBytes(raw) {
+    if (raw instanceof Uint8Array) return raw.byteLength > 0 ? raw : null;
+    if (ArrayBuffer.isView(raw) && raw.byteLength > 0) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+    return null;
+  }
+
+  function getAvatarBytes(entityId) {
+    if (!entityId) return null;
+    return avatarBytesMap[entityId] || null;
+  }
+
+  function hasCustomAvatar(entityId) {
+    return getAvatarBytes(entityId) !== null;
+  }
+
+  function setAvatarBytes(entityId, bytes) {
+    if (!entityId) return;
+    const normalized = toAvatarBytes(bytes);
+    if (normalized) {
+      avatarBytesMap[entityId] = normalized;
+    } else {
+      delete avatarBytesMap[entityId];
+    }
+    bumpAvatarRevision();
+  }
+
+  function replaceAllAvatars(map) {
+    for (const k of Object.keys(avatarBytesMap)) {
+      delete avatarBytesMap[k];
+    }
+    if (map && typeof map === 'object') {
+      for (const k of Object.keys(map)) {
+        const normalized = toAvatarBytes(map[k]);
+        if (normalized) avatarBytesMap[k] = normalized;
+      }
+    }
+    bumpAvatarRevision();
+  }
+
+  function decodeAvatarBytes(bytes) {
+    const cached = avatarDecodedCache.get(bytes);
+    if (cached) return cached;
+    const promise = (async function () {
+      try {
+        if (typeof global.Blob === 'function' && typeof global.createImageBitmap === 'function') {
+          const blob = new global.Blob([bytes], { type: 'image/png' });
+          return await global.createImageBitmap(blob);
+        }
+        if (typeof global.FileReader === 'function' && typeof global.Image === 'function' && typeof global.Blob === 'function') {
+          const blob = new global.Blob([bytes], { type: 'image/png' });
+          const dataUrl = await new Promise(function (resolve, reject) {
+            const reader = new global.FileReader();
+            reader.onload = function () { resolve(String(reader.result || '')); };
+            reader.onerror = function () { reject(new Error('read_failed')); };
+            reader.readAsDataURL(blob);
+          });
+          return await new Promise(function (resolve, reject) {
+            const img = new global.Image();
+            img.onload = function () { resolve(img); };
+            img.onerror = function () { reject(new Error('decode_failed')); };
+            img.src = dataUrl;
+          });
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    })();
+    avatarDecodedCache.set(bytes, promise);
+    return promise;
+  }
+
+  function paintAvatarCanvas(canvas, bytes) {
+    if (!canvas || typeof canvas.getContext !== 'function') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    decodeAvatarBytes(bytes).then(function (img) {
+      if (!img) return;
+      const iw = img.width || img.naturalWidth || 0;
+      const ih = img.height || img.naturalHeight || 0;
+      if (iw <= 0 || ih <= 0) return;
+      const side = Math.min(iw, ih);
+      const sx = Math.floor((iw - side) / 2);
+      const sy = Math.floor((ih - side) / 2);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, canvas.width, canvas.height);
+      if (canvas.classList) canvas.classList.add('is-loaded');
+    });
+  }
 
   /** 读本地色盘偏好。只存 `entityId -> 0..5`，值极短。 */
   function readAvatarMap() {
@@ -533,6 +643,7 @@
     const map = readAvatarMap();
     map[entityId] = ((slot % AVATAR_SLOTS) + AVATAR_SLOTS) % AVATAR_SLOTS;
     writeAvatarMap(map);
+    bumpAvatarRevision();
   }
 
   /** 取显示名首字（兼容中文与 emoji）。 */
@@ -545,15 +656,40 @@
   /**
    * 建伙伴头像徽章。
    *
+   * 优先绘制自定义 PNG 头像（通过 `<canvas>` + `createImageBitmap` 绘制，DOM
+   * `outerHTML` 零 base64、零文件路径）；未设置时退回 6 色盘 + 首字徽章。
+   *
    * @param {string} entityId
    * @param {string} displayName
-   * @param {string} [size] `sm` / `md` / `lg`
+   * @param {string} [size] `sm` / `md` / `lg` / `xl`
+   * @param {{ bytes?: Uint8Array | null, slot?: number }} [options] 预览覆盖项
    */
-  function avatar(entityId, displayName, size) {
-    const slot = avatarSlot(entityId);
-    const node = el('span', 'avatar avatar-' + slot + (size ? ' avatar-' + size : ''));
+  function avatar(entityId, displayName, size, options) {
+    const hasOverrideBytes =
+      options && typeof options === 'object' && Object.prototype.hasOwnProperty.call(options, 'bytes');
+    const customBytes = hasOverrideBytes ? toAvatarBytes(options.bytes) : getAvatarBytes(entityId);
+    const slot =
+      options && typeof options.slot === 'number'
+        ? ((options.slot % AVATAR_SLOTS) + AVATAR_SLOTS) % AVATAR_SLOTS
+        : avatarSlot(entityId);
+    const node = el(
+      'span',
+      'avatar avatar-' +
+        slot +
+        (size ? ' avatar-' + size : '') +
+        (customBytes ? ' has-avatar-image' : ''),
+    );
     attrs(node, { 'aria-hidden': 'true' });
     node.appendChild(el('span', 'avatar-glyph', firstGlyph(displayName)));
+    if (customBytes) {
+      node.setAttribute('data-avatar-custom', '1');
+      const px = AVATAR_CANVAS_PX[size] || 72;
+      const canvas = el('canvas', 'avatar-canvas');
+      canvas.width = px;
+      canvas.height = px;
+      node.appendChild(canvas);
+      paintAvatarCanvas(canvas, customBytes);
+    }
     return node;
   }
 
@@ -1239,6 +1375,10 @@
   wisp.avatarSlot = avatarSlot;
   wisp.setAvatarSlot = setAvatarSlot;
   wisp.AVATAR_SLOTS = AVATAR_SLOTS;
+  wisp.getAvatarBytes = getAvatarBytes;
+  wisp.hasCustomAvatar = hasCustomAvatar;
+  wisp.setAvatarBytes = setAvatarBytes;
+  wisp.replaceAllAvatars = replaceAllAvatars;
   wisp.byId = byId;
   wisp.maybeById = maybeById;
   wisp.shortFingerprint = shortFingerprint;
@@ -1276,4 +1416,856 @@
   wisp.debounce = debounce;
   wisp.emptyState = emptyState;
   wisp.sectionHead = sectionHead;
+
+  // -------------------------------------------------------------------------
+  // 实时思绪流（Live Trace）共享存储与无 innerHTML 渲染组件
+  //
+  // 同时服务：
+  //   1. 主聊天内联默认折叠的思考/工具块（仅 `track === 'chat'`）；
+  //   2. 右侧检视器「思绪」页签（全部 / 世界 / 后台 / 桌面 分轨）；
+  //   3. 独立置顶思绪小窗（`#mind-popout`）。
+  // -------------------------------------------------------------------------
+
+  const MAX_CLIENT_TRACES_PER_ENTITY = 100;
+  const MAX_TRACE_IMAGE_CACHE = 80;
+  const traceTurnsByEntity = Object.create(null);
+  const traceListeners = new Set();
+  const focusEntityListeners = new Set();
+  const expandedTraceTurns = new Set();
+  const expandedTraceTools = new Set();
+  const traceImageUrlCache = new Map();
+  const traceImageInflight = new Map();
+
+  function bytesToDataUrl(bytes, mimeType) {
+    const chunkSize = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+      const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+      parts.push(String.fromCharCode.apply(null, slice));
+    }
+    const safeMime =
+      mimeType === 'image/jpeg' || mimeType === 'image/webp' ? mimeType : 'image/png';
+    return 'data:' + safeMime + ';base64,' + window.btoa(parts.join(''));
+  }
+
+  function fetchTraceImageUrl(entityId, imageId) {
+    const key = entityId + ':' + imageId;
+    if (traceImageUrlCache.has(key)) {
+      return Promise.resolve(traceImageUrlCache.get(key));
+    }
+    if (traceImageInflight.has(key)) {
+      return traceImageInflight.get(key);
+    }
+    const api = window.wisp && window.wisp.chat && window.wisp.chat.traceImage;
+    if (typeof api !== 'function') {
+      return Promise.resolve(null);
+    }
+    const loadOnce = function (attempt) {
+      return api(entityId, imageId)
+        .then(function (res) {
+          const val = res && res.ok === true ? res.value : null;
+          if (val && val.found && val.bytes) {
+            const bytes =
+              val.bytes instanceof Uint8Array
+                ? val.bytes
+                : new Uint8Array(val.bytes);
+            const url = bytesToDataUrl(bytes, val.mimeType || 'image/png');
+            if (traceImageUrlCache.size >= MAX_TRACE_IMAGE_CACHE) {
+              const oldestKey = traceImageUrlCache.keys().next().value;
+              if (oldestKey !== undefined) {
+                traceImageUrlCache.delete(oldestKey);
+              }
+            }
+            traceImageUrlCache.set(key, url);
+            return url;
+          }
+          if (attempt < 1) {
+            return new Promise(function (resolveDelay) {
+              window.setTimeout(function () {
+                resolveDelay(loadOnce(attempt + 1));
+              }, 280);
+            });
+          }
+          return null;
+        })
+        .catch(function () {
+          return null;
+        });
+    };
+    const p = loadOnce(0).finally(function () {
+      traceImageInflight.delete(key);
+    });
+    traceImageInflight.set(key, p);
+    return p;
+  }
+
+  function openTraceImageLightbox(url, caption) {
+    const existing = document.getElementById('wisp-trace-lightbox');
+    if (existing) existing.remove();
+    const overlay = el('div', 'trace-lightbox');
+    overlay.id = 'wisp-trace-lightbox';
+    const dialog = el('div', 'trace-lightbox-card');
+    const head = el('div', 'trace-lightbox-head');
+    head.appendChild(el('span', 'trace-lightbox-caption', caption || '思绪预览图'));
+    const closeBtn = el('button', 'trace-lightbox-close', '×');
+    closeBtn.type = 'button';
+    head.appendChild(closeBtn);
+    const img = document.createElement('img');
+    img.className = 'trace-lightbox-img';
+    img.src = url;
+    img.alt = caption || '思绪预览图';
+    dialog.appendChild(head);
+    dialog.appendChild(img);
+    overlay.appendChild(dialog);
+
+    const dismiss = function () {
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    };
+    const onKeyDown = function (ev) {
+      if (ev.key === 'Escape') dismiss();
+    };
+    closeBtn.addEventListener('click', dismiss);
+    overlay.addEventListener('click', function (ev) {
+      if (ev.target === overlay) dismiss();
+    });
+    document.addEventListener('keydown', onKeyDown);
+    document.body.appendChild(overlay);
+  }
+
+  function buildTraceImageStrip(entityId, images) {
+    const strip = el('div', 'trace-image-strip');
+    for (const ref of images) {
+      const btn = el('button', 'trace-image-thumb');
+      btn.type = 'button';
+      btn.title = ref.altText || '点击放大查看';
+      const placeholder = el('span', 'trace-image-loading', '加载预览…');
+      btn.appendChild(placeholder);
+      if (ref.altText) {
+        btn.appendChild(el('span', 'trace-image-cap', ref.altText));
+      }
+      fetchTraceImageUrl(entityId, ref.imageId).then(function (url) {
+        if (!url) {
+          placeholder.textContent = '预览图已过期';
+          return;
+        }
+        const img = document.createElement('img');
+        img.className = 'trace-image-el';
+        img.src = url;
+        img.alt = ref.altText || '预览图';
+        placeholder.replaceWith(img);
+        btn.addEventListener('click', function () {
+          openTraceImageLightbox(url, ref.altText || '思绪预览图');
+        });
+      });
+      strip.appendChild(btn);
+    }
+    return strip;
+  }
+
+  function cloneTraceTool(tc) {
+    return {
+      callId: String(tc.callId || ''),
+      name: String(tc.name || ''),
+      status: tc.status === 'ok' || tc.status === 'error' ? tc.status : 'running',
+      argsSummary: String(tc.argsSummary || ''),
+      resultSummary: tc.resultSummary ? String(tc.resultSummary) : '',
+      errorMessage: tc.errorMessage ? String(tc.errorMessage) : '',
+      images: Array.isArray(tc.images)
+        ? tc.images
+            .filter(function (img) {
+              return img && typeof img.imageId === 'string' && img.imageId !== '';
+            })
+            .map(function (img) {
+              return {
+                imageId: String(img.imageId),
+                mimeType: String(img.mimeType || 'image/png'),
+                altText: img.altText ? String(img.altText) : '',
+              };
+            })
+        : [],
+      startedAtMs: Number(tc.startedAtMs || 0),
+      finishedAtMs: tc.finishedAtMs !== undefined ? Number(tc.finishedAtMs) : null,
+      durationMs: tc.durationMs !== undefined ? Number(tc.durationMs) : null,
+    };
+  }
+
+  function cloneTraceStep(step) {
+    return {
+      stepIndex: Number(step.stepIndex || 0),
+      phase: String(step.phase || 'step'),
+      modelId: String(step.modelId || ''),
+      reasoningEffort:
+        typeof step.reasoningEffort === 'string' && step.reasoningEffort !== ''
+          ? step.reasoningEffort
+          : null,
+      status: step.status === 'completed' || step.status === 'failed' ? step.status : 'running',
+      reasoning: String(step.reasoning || ''),
+      reasoningTruncated: step.reasoningTruncated === true,
+      text: String(step.text || ''),
+      textTruncated: step.textTruncated === true,
+      replyText: String(step.replyText || ''),
+      toolCalls: Array.isArray(step.toolCalls) ? step.toolCalls.map(cloneTraceTool) : [],
+      startedAtMs: Number(step.startedAtMs || 0),
+      finishedAtMs: step.finishedAtMs !== undefined ? Number(step.finishedAtMs) : null,
+    };
+  }
+
+  function cloneTraceTurn(turn) {
+    return {
+      turnId: String(turn.turnId || ''),
+      entityId: String(turn.entityId || ''),
+      loopId: String(turn.loopId || ''),
+      loopKind: String(turn.loopKind || 'main'),
+      loopLabel: String(turn.loopLabel || '思绪'),
+      track: turn.track === 'chat' || turn.track === 'world' || turn.track === 'subbrain'
+        ? turn.track
+        : 'world',
+      sourceKind: String(turn.sourceKind || ''),
+      triggerSummary: String(turn.triggerSummary || ''),
+      modelId: String(turn.modelId || ''),
+      status: turn.status === 'completed' || turn.status === 'failed' || turn.status === 'aborted'
+        ? turn.status
+        : 'running',
+      startedAtMs: Number(turn.startedAtMs || 0),
+      finishedAtMs: turn.finishedAtMs !== undefined ? Number(turn.finishedAtMs) : null,
+      steps: Array.isArray(turn.steps) ? turn.steps.map(cloneTraceStep) : [],
+      replyText: String(turn.replyText || ''),
+      speeches: Array.isArray(turn.speeches)
+        ? turn.speeches.map(function (s) {
+            return {
+              channel: String(s.channel || ''),
+              text: String(s.text || ''),
+              recordedAtMs: Number(s.recordedAtMs || 0),
+            };
+          })
+        : [],
+      finalText: turn.finalText ? String(turn.finalText) : '',
+      errorMessage: turn.errorMessage ? String(turn.errorMessage) : '',
+    };
+  }
+
+  function ensureEntityTraceList(entityId) {
+    if (!traceTurnsByEntity[entityId]) traceTurnsByEntity[entityId] = [];
+    return traceTurnsByEntity[entityId];
+  }
+
+  function trimEntityTraces(entityId) {
+    const list = traceTurnsByEntity[entityId];
+    if (!list) return;
+    const chatReserve = 40;
+    while (list.length > MAX_CLIENT_TRACES_PER_ENTITY) {
+      let removeIdx = -1;
+      let completedChatCount = 0;
+      let firstNonChatIdx = -1;
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (!item || item.status === 'running') continue;
+        if (item.track === 'chat') {
+          completedChatCount += 1;
+        } else if (firstNonChatIdx < 0) {
+          firstNonChatIdx = i;
+        }
+      }
+      if (completedChatCount <= chatReserve && firstNonChatIdx >= 0) {
+        removeIdx = firstNonChatIdx;
+      } else {
+        const idx = list.findIndex(function (t) { return t.status !== 'running'; });
+        removeIdx = idx >= 0 ? idx : 0;
+      }
+      list.splice(removeIdx, 1);
+    }
+  }
+
+  function notifyTraceChange(entityId, eventType) {
+    for (const fn of traceListeners) {
+      try {
+        fn(entityId, eventType);
+      } catch (err) {
+        console.error('[mindTrace] 监听异常', err);
+      }
+    }
+  }
+
+  function hydrateEntityTraces(entityId, turns) {
+    if (!entityId) return;
+    const list = ensureEntityTraceList(entityId);
+    const byId = Object.create(null);
+    for (const existing of list) byId[existing.turnId] = existing;
+
+    const incoming = Array.isArray(turns) ? turns : [];
+    for (const raw of incoming) {
+      const cloned = cloneTraceTurn(raw);
+      const prev = byId[cloned.turnId];
+      // 若本地已收到更新鲜的增量或完成态，避免旧快照把本地新态冲掉
+      if (!prev) {
+        list.push(cloned);
+        byId[cloned.turnId] = cloned;
+      } else if (prev.status === 'running' && cloned.status !== 'running') {
+        const idx = list.indexOf(prev);
+        if (idx >= 0) list[idx] = cloned;
+        byId[cloned.turnId] = cloned;
+      } else if (cloned.steps.length > prev.steps.length || cloned.replyText.length > prev.replyText.length) {
+        const idx = list.indexOf(prev);
+        if (idx >= 0) list[idx] = cloned;
+        byId[cloned.turnId] = cloned;
+      }
+    }
+    list.sort(function (a, b) { return a.startedAtMs - b.startedAtMs; });
+    trimEntityTraces(entityId);
+    notifyTraceChange(entityId, 'hydrate');
+  }
+
+  function findTraceTurn(entityId, turnId) {
+    const list = traceTurnsByEntity[entityId];
+    if (!list) return null;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i].turnId === turnId) return list[i];
+    }
+    return null;
+  }
+
+  function applyTraceEvent(event) {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'focus-entity' && typeof event.entityId === 'string') {
+      for (const fn of focusEntityListeners) {
+        try { fn(event.entityId); } catch {}
+      }
+      return;
+    }
+
+    if (event.type === 'turn-start' && event.turn && event.turn.entityId) {
+      const turn = cloneTraceTurn(event.turn);
+      const list = ensureEntityTraceList(turn.entityId);
+      const existingIdx = list.findIndex(function (t) { return t.turnId === turn.turnId; });
+      if (existingIdx >= 0) list[existingIdx] = turn;
+      else list.push(turn);
+      trimEntityTraces(turn.entityId);
+      notifyTraceChange(turn.entityId, 'turn-start');
+      return;
+    }
+
+    const entityId = typeof event.entityId === 'string' ? event.entityId : '';
+    const turnId = typeof event.turnId === 'string' ? event.turnId : '';
+    if (!entityId || !turnId) return;
+    const turn = findTraceTurn(entityId, turnId);
+    if (!turn) return;
+
+    if (event.type === 'step-start' && event.step) {
+      const step = cloneTraceStep(event.step);
+      const idx = turn.steps.findIndex(function (s) { return s.stepIndex === step.stepIndex; });
+      if (idx >= 0) turn.steps[idx] = step;
+      else turn.steps.push(step);
+      notifyTraceChange(entityId, 'step-start');
+      return;
+    }
+
+    if (event.type === 'delta') {
+      const step = turn.steps.find(function (s) { return s.stepIndex === event.stepIndex; });
+      if (!step) return;
+      const chunk = String(event.text || '');
+      if (event.kind === 'reasoning') step.reasoning += chunk;
+      else if (event.kind === 'text') step.text += chunk;
+      else if (event.kind === 'reply') {
+        step.replyText += chunk;
+        turn.replyText += chunk;
+      }
+      notifyTraceChange(entityId, 'delta');
+      return;
+    }
+
+    if (event.type === 'step-reset') {
+      const step = turn.steps.find(function (s) { return s.stepIndex === event.stepIndex; });
+      if (!step) return;
+      if (step.replyText && turn.replyText.endsWith(step.replyText)) {
+        turn.replyText = turn.replyText.slice(0, turn.replyText.length - step.replyText.length);
+      }
+      step.reasoning = '';
+      step.reasoningTruncated = false;
+      step.text = '';
+      step.textTruncated = false;
+      step.replyText = '';
+      notifyTraceChange(entityId, 'step-reset');
+      return;
+    }
+
+    if (event.type === 'tool-start' && event.toolCall) {
+      const step = turn.steps.find(function (s) { return s.stepIndex === event.stepIndex; });
+      if (!step) return;
+      const tc = cloneTraceTool(event.toolCall);
+      const idx = step.toolCalls.findIndex(function (item) { return item.callId === tc.callId; });
+      if (idx >= 0) step.toolCalls[idx] = tc;
+      else step.toolCalls.push(tc);
+      notifyTraceChange(entityId, 'tool-start');
+      return;
+    }
+
+    if (event.type === 'tool-end' && event.toolCall) {
+      const step = turn.steps.find(function (s) { return s.stepIndex === event.stepIndex; });
+      if (!step) return;
+      const tc = cloneTraceTool(event.toolCall);
+      const idx = step.toolCalls.findIndex(function (item) { return item.callId === tc.callId; });
+      if (idx >= 0) step.toolCalls[idx] = tc;
+      else step.toolCalls.push(tc);
+      notifyTraceChange(entityId, 'tool-end');
+      return;
+    }
+
+    if (event.type === 'speech' && event.speech) {
+      turn.speeches.push({
+        channel: String(event.speech.channel || ''),
+        text: String(event.speech.text || ''),
+        recordedAtMs: Number(event.speech.recordedAtMs || 0),
+      });
+      notifyTraceChange(entityId, 'speech');
+      return;
+    }
+
+    if (event.type === 'step-end') {
+      const step = turn.steps.find(function (s) { return s.stepIndex === event.stepIndex; });
+      if (!step) return;
+      step.status = event.status === 'failed' ? 'failed' : 'completed';
+      step.finishedAtMs = Number(event.finishedAtMs || Date.now());
+      if (!step.reasoning && typeof event.reasoning === 'string' && event.reasoning) {
+        step.reasoning = event.reasoning;
+        step.reasoningTruncated = event.reasoningTruncated === true;
+      }
+      if (!step.text && typeof event.text === 'string' && event.text) {
+        step.text = event.text;
+        step.textTruncated = event.textTruncated === true;
+      }
+      notifyTraceChange(entityId, 'step-end');
+      return;
+    }
+
+    if (event.type === 'turn-end') {
+      turn.status =
+        event.status === 'completed' || event.status === 'failed' || event.status === 'aborted'
+          ? event.status
+          : 'completed';
+      turn.finishedAtMs = Number(event.finishedAtMs || Date.now());
+      if (typeof event.finalText === 'string' && event.finalText) {
+        turn.finalText = event.finalText;
+      }
+      if (typeof event.errorMessage === 'string' && event.errorMessage) {
+        turn.errorMessage = event.errorMessage;
+      }
+      for (const step of turn.steps) {
+        if (step.status === 'running') {
+          step.status = turn.status === 'completed' ? 'completed' : 'failed';
+          step.finishedAtMs = turn.finishedAtMs;
+        }
+        for (const tc of step.toolCalls) {
+          if (tc.status === 'running') {
+            tc.status = turn.status === 'completed' ? 'ok' : 'error';
+            tc.finishedAtMs = turn.finishedAtMs;
+            tc.durationMs = Math.max(0, turn.finishedAtMs - tc.startedAtMs);
+          }
+        }
+      }
+      notifyTraceChange(entityId, 'turn-end');
+    }
+  }
+
+  function formatTraceDuration(startedAtMs, finishedAtMs) {
+    const end = finishedAtMs !== null && finishedAtMs !== undefined ? finishedAtMs : Date.now();
+    const ms = Math.max(0, end - Number(startedAtMs || end));
+    if (ms < 1000) return ms + 'ms';
+    const sec = ms / 1000;
+    if (sec < 60) return sec.toFixed(1) + 's';
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    return m + 'm ' + s + 's';
+  }
+
+  function countTraceMetrics(turn) {
+    let reasoningChars = 0;
+    let toolCount = 0;
+    let runningTool = null;
+    let hasProcessText = false;
+    for (const step of turn.steps) {
+      reasoningChars += step.reasoning.length;
+      if (step.text && step.text.trim() !== '') hasProcessText = true;
+      for (const tc of step.toolCalls) {
+        if (tc.name === 'ui_say') continue;
+        toolCount += 1;
+        if (tc.status === 'running') runningTool = tc.name;
+      }
+    }
+    return {
+      reasoningChars: reasoningChars,
+      toolCount: toolCount,
+      runningTool: runningTool,
+      hasDetails: reasoningChars > 0 || toolCount > 0 || hasProcessText,
+    };
+  }
+
+  function buildTraceSummaryLabel(turn, metrics) {
+    const dur = formatTraceDuration(turn.startedAtMs, turn.finishedAtMs);
+    if (turn.status === 'running') {
+      if (metrics.runningTool) {
+        return '执行 ' + foldLongRuns(metrics.runningTool) + '… · ' + dur;
+      }
+      if (metrics.reasoningChars > 0) {
+        return '思考中 · ' + dur + '（' + metrics.reasoningChars + ' 字）';
+      }
+      if (metrics.toolCount > 0) {
+        return '处理中 · 已调用 ' + metrics.toolCount + ' 个工具 · ' + dur;
+      }
+      return '思考中 · ' + dur;
+    }
+    const parts = [];
+    if (turn.status === 'failed') parts.push('已失败');
+    else if (turn.status === 'aborted') parts.push('已中止');
+    else parts.push(metrics.reasoningChars > 0 ? '已思考' : '过程详情');
+    parts.push(dur);
+    if (metrics.reasoningChars > 0) parts.push(metrics.reasoningChars + ' 字');
+    if (metrics.toolCount > 0) parts.push(metrics.toolCount + ' 次工具调用');
+    return parts.join(' · ');
+  }
+
+  const EFFORT_SHORT_LABELS = {
+    none: '关闭',
+    low: '低',
+    medium: '中',
+    high: '高',
+    max: '最高',
+  };
+
+  function formatStepEffortLabel(effort) {
+    if (!effort) return '默认';
+    return EFFORT_SHORT_LABELS[effort] || effort;
+  }
+
+  function buildStepsDom(turn, options) {
+    const hideUiSay = Boolean(options && options.hideUiSay);
+    const container = el('div', 'trace-steps');
+    if (turn.steps.length === 0) {
+      container.appendChild(el('div', 'trace-empty-step', turn.status === 'running' ? '正在等待模型响应…' : '无思考或工具过程'));
+      return container;
+    }
+
+    for (const step of turn.steps) {
+      const visibleTools = hideUiSay
+        ? step.toolCalls.filter(function (tc) { return tc.name !== 'ui_say'; })
+        : step.toolCalls;
+      const hasReasoning = step.reasoning !== '';
+      const hasRawText = step.text !== '' && step.text.trim() !== '';
+      if (!hasReasoning && visibleTools.length === 0 && !hasRawText && step.status !== 'running') {
+        continue;
+      }
+
+      const stepNode = el('div', 'trace-step' + (step.status === 'running' ? ' is-running' : ''));
+      const stepTitle =
+        step.phase === 'distill'
+          ? '记忆提炼'
+          : step.phase === 'wrap-up'
+            ? '收束步骤'
+            : '步骤 ' + (step.stepIndex + 1);
+      const stepHead = el('div', 'trace-step-head');
+      stepHead.appendChild(el('span', 'trace-step-title', stepTitle));
+      if (step.modelId) {
+        stepHead.appendChild(el('span', 'trace-step-model', foldLongRuns(step.modelId)));
+      }
+      stepHead.appendChild(
+        el(
+          'span',
+          'trace-step-effort' + (step.reasoningEffort ? ' is-' + step.reasoningEffort : ''),
+          '思考:' + formatStepEffortLabel(step.reasoningEffort),
+        ),
+      );
+      stepHead.appendChild(
+        el(
+          'span',
+          'trace-step-dur',
+          step.status === 'running'
+            ? '进行中 ' + formatTraceDuration(step.startedAtMs, null)
+            : formatTraceDuration(step.startedAtMs, step.finishedAtMs),
+        ),
+      );
+      stepNode.appendChild(stepHead);
+
+      if (hasReasoning) {
+        const block = el('div', 'trace-reasoning');
+        block.textContent = foldLongRuns(step.reasoning) + (step.reasoningTruncated ? '\n…（内容过长已截断）' : '');
+        stepNode.appendChild(block);
+      } else if (step.status === 'running' && visibleTools.length === 0 && !hasRawText) {
+        stepNode.appendChild(el('div', 'trace-reasoning is-waiting', '等待思考或工具输出…'));
+      }
+
+      if (hasRawText) {
+        const note = el('div', 'trace-mono-note');
+        note.appendChild(el('span', 'trace-note-tag', '内部输出'));
+        note.appendChild(el('span', 'trace-note-body', foldLongRuns(step.text)));
+        stepNode.appendChild(note);
+      }
+
+      if (visibleTools.length > 0) {
+        const toolList = el('div', 'trace-tools');
+        for (const tc of visibleTools) {
+          const toolKey = turn.turnId + ':' + tc.callId;
+          const details = el('details', 'trace-tool is-' + tc.status);
+          if (expandedTraceTools.has(toolKey)) details.open = true;
+          details.addEventListener('toggle', function () {
+            if (details.open) expandedTraceTools.add(toolKey);
+            else expandedTraceTools.delete(toolKey);
+          });
+
+          const summary = el('summary', 'trace-tool-head');
+          const badge = tc.status === 'running' ? '⚙' : tc.status === 'ok' ? '✓' : '✕';
+          summary.appendChild(el('span', 'trace-tool-state', badge));
+          summary.appendChild(el('span', 'trace-tool-name', foldLongRuns(tc.name)));
+          if (Array.isArray(tc.images) && tc.images.length > 0) {
+            summary.appendChild(el('span', 'trace-tool-img-badge', '图 ' + tc.images.length));
+          }
+          const durText =
+            tc.status === 'running'
+              ? '执行中…'
+              : tc.durationMs !== null && tc.durationMs !== undefined
+                ? tc.durationMs < 1000
+                  ? tc.durationMs + 'ms'
+                  : (tc.durationMs / 1000).toFixed(1) + 's'
+                : '';
+          if (durText) summary.appendChild(el('span', 'trace-tool-dur', durText));
+          details.appendChild(summary);
+
+          const payload = el('div', 'trace-tool-body');
+          if (tc.argsSummary) {
+            const argsRow = el('div', 'trace-tool-kv');
+            argsRow.appendChild(el('span', 'trace-tool-k', '参数'));
+            argsRow.appendChild(el('code', 'trace-tool-v', foldLongRuns(tc.argsSummary)));
+            payload.appendChild(argsRow);
+          }
+          if (tc.errorMessage) {
+            const errRow = el('div', 'trace-tool-kv is-error');
+            errRow.appendChild(el('span', 'trace-tool-k', '错误'));
+            errRow.appendChild(el('code', 'trace-tool-v', foldLongRuns(tc.errorMessage)));
+            payload.appendChild(errRow);
+          } else if (tc.resultSummary) {
+            const resRow = el('div', 'trace-tool-kv');
+            resRow.appendChild(el('span', 'trace-tool-k', '结果'));
+            resRow.appendChild(el('code', 'trace-tool-v', foldLongRuns(tc.resultSummary)));
+            payload.appendChild(resRow);
+          }
+          if (!tc.argsSummary && !tc.resultSummary && !tc.errorMessage) {
+            payload.appendChild(el('div', 'trace-tool-empty', '无参数与返回详情'));
+          }
+          details.appendChild(payload);
+          toolList.appendChild(details);
+          if (Array.isArray(tc.images) && tc.images.length > 0) {
+            toolList.appendChild(buildTraceImageStrip(turn.entityId, tc.images));
+          }
+        }
+        stepNode.appendChild(toolList);
+      }
+
+      container.appendChild(stepNode);
+    }
+
+    if (turn.errorMessage) {
+      container.appendChild(el('div', 'trace-error', '错误：' + foldLongRuns(turn.errorMessage)));
+    }
+    return container;
+  }
+
+  /**
+   * 构造主聊天助手气泡内联的默认折叠思考/工具块。
+   * 仅在有思考过程、工具调用或仍在思考时返回节点；纯正文回复返回 null。
+   */
+  function buildInlineChatFold(turn) {
+    if (!turn) return null;
+    const metrics = countTraceMetrics(turn);
+    if (!metrics.hasDetails && turn.status !== 'running') return null;
+
+    const details = el(
+      'details',
+      'trace-fold' + (turn.status === 'running' ? ' is-running' : '') + (turn.status === 'failed' ? ' is-failed' : ''),
+    );
+    const foldKey = 'chat:' + turn.turnId;
+    if (expandedTraceTurns.has(foldKey)) details.open = true;
+    details.addEventListener('toggle', function () {
+      if (details.open) expandedTraceTurns.add(foldKey);
+      else expandedTraceTurns.delete(foldKey);
+    });
+
+    const summary = el('summary', 'trace-fold-summary');
+    summary.appendChild(el('span', 'trace-fold-dot' + (turn.status === 'running' ? ' is-live' : '')));
+    summary.appendChild(el('span', 'trace-fold-label', buildTraceSummaryLabel(turn, metrics)));
+    details.appendChild(summary);
+    details.appendChild(buildStepsDom(turn, { hideUiSay: true }));
+    return details;
+  }
+
+  const TRACK_BADGE_LABELS = {
+    world: '世界',
+    subbrain: '后台',
+    chat: '桌面',
+  };
+
+  /** 构造右侧「思绪」页签与独立小窗通用的思绪卡片（思考/工具默认折叠）。 */
+  function buildMindCard(turn) {
+    const card = el(
+      'article',
+      'mind-card is-track-' + turn.track + ' is-status-' + turn.status,
+    );
+    attrs(card, { 'data-turn-id': turn.turnId, 'data-track': turn.track });
+
+    const head = el('div', 'mind-card-head');
+    head.appendChild(el('span', 'mind-track-badge is-' + turn.track, TRACK_BADGE_LABELS[turn.track] || '思绪'));
+    head.appendChild(el('span', 'mind-loop-label', foldLongRuns(turn.loopLabel)));
+    head.appendChild(
+      el(
+        'span',
+        'mind-card-status' + (turn.status === 'running' ? ' is-live' : ''),
+        turn.status === 'running'
+          ? '进行中 · ' + formatTraceDuration(turn.startedAtMs, null)
+          : turn.status === 'failed'
+            ? '失败 · ' + formatTraceDuration(turn.startedAtMs, turn.finishedAtMs)
+            : turn.status === 'aborted'
+              ? '已中止'
+              : formatTraceDuration(turn.startedAtMs, turn.finishedAtMs) + ' · ' + relativeTime(turn.finishedAtMs || turn.startedAtMs),
+      ),
+    );
+    card.appendChild(head);
+
+    if (turn.triggerSummary) {
+      card.appendChild(el('div', 'mind-card-trigger', foldLongRuns(turn.triggerSummary)));
+    }
+
+    // 游戏内/外部发言或后台专项结论直接高亮展示在卡片上，免展开即可与思考对照
+    const externalSpeeches = turn.speeches.filter(function (s) { return s.channel !== 'ui'; });
+    if (externalSpeeches.length > 0) {
+      for (const sp of externalSpeeches) {
+        const quote = el('div', 'mind-card-speech');
+        quote.appendChild(el('span', 'mind-speech-tag', '对外发言'));
+        quote.appendChild(el('span', 'mind-speech-text', foldLongRuns(sp.text)));
+        card.appendChild(quote);
+      }
+    } else if (turn.track === 'chat' && (turn.finalText || turn.replyText)) {
+      const quote = el('div', 'mind-card-speech is-chat');
+      quote.appendChild(el('span', 'mind-speech-tag', '桌面回复'));
+      quote.appendChild(el('span', 'mind-speech-text', foldLongRuns(turn.finalText || turn.replyText)));
+      card.appendChild(quote);
+    } else if (turn.track === 'subbrain' && turn.finalText) {
+      const quote = el('div', 'mind-card-speech is-subbrain');
+      quote.appendChild(el('span', 'mind-speech-tag', '结论'));
+      quote.appendChild(el('span', 'mind-speech-text', foldLongRuns(turn.finalText)));
+      card.appendChild(quote);
+    }
+
+    const metrics = countTraceMetrics(turn);
+    const details = el('details', 'mind-card-fold');
+    const foldKey = 'mind:' + turn.turnId;
+    if (expandedTraceTurns.has(foldKey)) details.open = true;
+    details.addEventListener('toggle', function () {
+      if (details.open) expandedTraceTurns.add(foldKey);
+      else expandedTraceTurns.delete(foldKey);
+    });
+
+    const summary = el('summary', 'mind-card-fold-summary');
+    summary.appendChild(el('span', 'trace-fold-dot' + (turn.status === 'running' ? ' is-live' : '')));
+    summary.appendChild(el('span', null, buildTraceSummaryLabel(turn, metrics)));
+    details.appendChild(summary);
+    details.appendChild(buildStepsDom(turn, { hideUiSay: false }));
+    card.appendChild(details);
+
+    return card;
+  }
+
+  /**
+   * 渲染思绪列表到目标容器（右侧「思绪」页签与独立小窗共用）：
+   * 活跃并发回合置顶，历史回合按时间倒序排在下方。
+   */
+  function renderMindFeed(host, entityId, trackFilter) {
+    if (!host) return { runningTotal: 0, runningByTrack: { chat: 0, world: 0, subbrain: 0 } };
+    const all = entityId && traceTurnsByEntity[entityId] ? traceTurnsByEntity[entityId] : [];
+    const runningByTrack = { chat: 0, world: 0, subbrain: 0 };
+    let runningTotal = 0;
+    for (const t of all) {
+      if (t.status === 'running') {
+        runningTotal += 1;
+        if (runningByTrack[t.track] !== undefined) runningByTrack[t.track] += 1;
+      }
+    }
+
+    const filtered = trackFilter && trackFilter !== 'all'
+      ? all.filter(function (t) { return t.track === trackFilter; })
+      : all;
+
+    const running = [];
+    const finished = [];
+    for (const t of filtered) {
+      if (t.status === 'running') running.push(t);
+      else finished.push(t);
+    }
+    running.sort(function (a, b) { return b.startedAtMs - a.startedAtMs; });
+    finished.sort(function (a, b) { return (b.finishedAtMs || b.startedAtMs) - (a.finishedAtMs || a.startedAtMs); });
+
+    clear(host);
+    if (!entityId) {
+      host.appendChild(el('div', 'mind-empty', '请先选择一个伙伴。'));
+      return { runningTotal: 0, runningByTrack: runningByTrack };
+    }
+    if (running.length === 0 && finished.length === 0) {
+      const label =
+        trackFilter === 'world'
+          ? '还没有世界内思考记录'
+          : trackFilter === 'subbrain'
+            ? '还没有后台思考 / 记忆提炼记录'
+            : trackFilter === 'chat'
+              ? '还没有桌面聊天思考记录'
+              : '还没有思绪活动，等伙伴开始思考或行动时会实时流式展示在这里。';
+      host.appendChild(el('div', 'mind-empty', label));
+      return { runningTotal: runningTotal, runningByTrack: runningByTrack };
+    }
+
+    if (running.length > 0) {
+      const liveHead = el('div', 'mind-group-head is-live', '进行中（' + running.length + '）');
+      host.appendChild(liveHead);
+      for (const turn of running) {
+        host.appendChild(buildMindCard(turn));
+      }
+    }
+
+    if (finished.length > 0) {
+      const histHead = el('div', 'mind-group-head', '最近记录（' + finished.length + '）');
+      host.appendChild(histHead);
+      for (const turn of finished) {
+        host.appendChild(buildMindCard(turn));
+      }
+    }
+
+    return { runningTotal: runningTotal, runningByTrack: runningByTrack };
+  }
+
+  wisp.mindTrace = {
+    getTurns(entityId) {
+      return entityId && traceTurnsByEntity[entityId] ? traceTurnsByEntity[entityId] : [];
+    },
+    hydrate: hydrateEntityTraces,
+    applyEvent: applyTraceEvent,
+    onChange(listener) {
+      traceListeners.add(listener);
+      return function () { traceListeners.delete(listener); };
+    },
+    onFocusEntity(listener) {
+      focusEntityListeners.add(listener);
+      return function () { focusEntityListeners.delete(listener); };
+    },
+    buildInlineChatFold: buildInlineChatFold,
+    buildMindCard: buildMindCard,
+    renderMindFeed: renderMindFeed,
+    runningSummary(entityId) {
+      const all = entityId && traceTurnsByEntity[entityId] ? traceTurnsByEntity[entityId] : [];
+      const byTrack = { chat: 0, world: 0, subbrain: 0 };
+      let total = 0;
+      for (const t of all) {
+        if (t.status === 'running') {
+          total += 1;
+          if (byTrack[t.track] !== undefined) byTrack[t.track] += 1;
+        }
+      }
+      return { total: total, byTrack: byTrack };
+    },
+  };
 })(window);

@@ -905,5 +905,25 @@ check(
   JSON.stringify(unsetEffortBody),
 );
 
+console.log('\n=== 8 · DeepSeek / OpenAI Prompt Cache 用量解析 ===');
+
+const dsCacheSse = [
+  'data: {"choices":[{"delta":{"content":"收到"}}]}',
+  'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":24500,"completion_tokens":120,"prompt_cache_hit_tokens":21000,"prompt_cache_miss_tokens":3500}}',
+  'data: [DONE]',
+].join('\n');
+const dsCacheParsed = parseSseChunks(dsCacheSse);
+eq('DeepSeek cacheReadTokens 来自 prompt_cache_hit_tokens', dsCacheParsed.usage?.cacheReadTokens, 21000);
+eq('DeepSeek cacheWriteTokens 来自 prompt_cache_miss_tokens', dsCacheParsed.usage?.cacheWriteTokens, 3500);
+
+const oaiCacheSse = [
+  'data: {"choices":[{"delta":{"content":"ok"}}]}',
+  'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":9600}}}',
+  'data: [DONE]',
+].join('\n');
+const oaiCacheParsed = parseSseChunks(oaiCacheSse);
+eq('OpenAI cacheReadTokens 来自 prompt_tokens_details.cached_tokens', oaiCacheParsed.usage?.cacheReadTokens, 9600);
+eq('OpenAI 未提供 miss 字段时不伪造 cacheWriteTokens', oaiCacheParsed.usage?.cacheWriteTokens, undefined);
+
 summary('OpenAI Tool Calling');
 process.exit(exitCodeForFailures());

@@ -99,14 +99,14 @@ function makeEntityParams(entityId, memory = makeFakeMemory(entityId)) {
     persona: {
       files: {
         'IDENTITY.md': `我叫小喵 (${entityId})`,
-        'CONDUCT.md': '实战中谨慎观察再行动',
+        'SAFETY.md': '实战中谨慎观察再行动',
         'SPEECH_STYLE.md': '自然第一人称口吻',
         'RELATIONSHIPS.md': '',
       },
       fingerprint: `fp-${entityId}`,
       bytes: {
         'IDENTITY.md': 24,
-        'CONDUCT.md': 30,
+        'SAFETY.md': 30,
         'SPEECH_STYLE.md': 24,
         'RELATIONSHIPS.md': 0,
       },

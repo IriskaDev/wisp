@@ -113,7 +113,7 @@ try {
     String(inspected.persona?.identity).slice(0, 40),
   );
   check(
-    'inspect 返回 CONDUCT.md 正文',
+    'inspect 返回 SAFETY.md 正文',
     typeof inspected.persona?.conduct === 'string' && inspected.persona.conduct.length > 0,
     '',
   );

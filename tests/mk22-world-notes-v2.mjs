@@ -73,12 +73,12 @@ function makeFakePersona(entityId) {
   return {
     files: {
       'IDENTITY.md': `Identity ${entityId}`,
-      'CONDUCT.md': 'Honest.',
+      'SAFETY.md': 'Honest.',
       'SPEECH_STYLE.md': 'Clear.',
       'RELATIONSHIPS.md': 'Partner',
     },
     fingerprint: `sha256:${'d'.repeat(64)}`,
-    bytes: { 'IDENTITY.md': 20, 'CONDUCT.md': 8, 'SPEECH_STYLE.md': 6, 'RELATIONSHIPS.md': 7 },
+    bytes: { 'IDENTITY.md': 20, 'SAFETY.md': 8, 'SPEECH_STYLE.md': 6, 'RELATIONSHIPS.md': 7 },
   };
 }
 

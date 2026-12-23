@@ -2,8 +2,8 @@
  * `@wisp/play` Playbook 分层规约辅助（100% 游戏无关）。
  *
  * 将当前活跃世界对应游戏插件提供的 `GamePlaybookProvider` 裁剪为：
- *   1. 常驻紧凑目录 `play-playbook-index`（硬裁剪 `<= 1200` 码点，减少固定上下文膨胀）；
- *   2. 按需查阅正文 `play_consult_playbook(sectionId)`（硬裁剪 `<= 4000` 码点，并附带当前世界个人笔记）。
+ *   1. 常驻紧凑目录 `play-playbook-index`（硬裁剪 `<= 2400` 码点，减少固定上下文膨胀）；
+ *   2. 按需查阅正文 `play_consult_playbook(sectionId)`（硬裁剪 `<= 8000` 码点，并附带当前世界个人笔记）。
  */
 
 import {
@@ -164,7 +164,7 @@ export function resolveActivePlaybook(
   return { active, provider: adapter.playbook };
 }
 
-/** 将插件返回的 `PlaybookIndex` 归一化并裁剪渲染为常驻目录文本（上限 1200 码点）。 */
+/** 将插件返回的 `PlaybookIndex` 归一化并裁剪渲染为常驻目录文本（上限 2400 码点）。 */
 export function renderPlaybookIndexText(
   rawIndex: PlaybookIndex | null | undefined,
   worldLabel?: string,
@@ -176,7 +176,7 @@ export function renderPlaybookIndexText(
 
   const guardrails = Array.isArray(rawIndex.guardrails)
     ? rawIndex.guardrails
-        .map((g) => cleanShortLine(g, 120))
+        .map((g) => cleanShortLine(g, 200))
         .filter((g) => g !== '')
         .slice(0, PLAY_PLAYBOOK_MAX_GUARDRAILS)
     : [];
@@ -193,15 +193,15 @@ export function renderPlaybookIndexText(
         .slice(0, PLAY_PLAYBOOK_MAX_TOPICS)
         .map((t) => ({
           sectionId: t.sectionId,
-          title: cleanShortLine(t.title, 48) || t.sectionId,
-          summary: cleanShortLine(t.summary, 120),
+          title: cleanShortLine(t.title, 64) || t.sectionId,
+          summary: cleanShortLine(t.summary, 160),
         }))
     : [];
 
   const suggested = Array.isArray(rawIndex.suggestedSections)
     ? rawIndex.suggestedSections
         .filter((s): s is string => typeof s === 'string' && PLAY_PLAYBOOK_SECTION_ID_RE.test(s))
-        .slice(0, 6)
+        .slice(0, 12)
     : [];
 
   if (guardrails.length === 0 && topics.length === 0) {

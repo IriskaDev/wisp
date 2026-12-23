@@ -69,7 +69,7 @@ async function waitUntil(predicate, timeoutMs = 5000, label = 'condition') {
 function makePersona(name) {
   const files = {
     'IDENTITY.md': `我是${name}，测试实体。`,
-    'CONDUCT.md': '如实表达，遵守边界。',
+    'SAFETY.md': '如实表达，遵守边界。',
     'SPEECH_STYLE.md': '简洁自然。',
     'RELATIONSHIPS.md': '用户是朋友。',
   };

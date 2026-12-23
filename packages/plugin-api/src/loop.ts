@@ -29,6 +29,8 @@ export type LoopKind = 'main' | (string & {});
 export interface LoopSpec {
   readonly loopId?: string;
   readonly loopKind: LoopKind;
+  /** Optional human-readable label for live trace observation UI (e.g. '自我复盘'). */
+  readonly displayName?: string;
   /** chat-turn commits dialogue turns; side-effect-only runs in background without writing chat turns. */
   readonly commitMode: 'chat-turn' | 'side-effect-only';
   /** Scheduling concurrency lane: foreground and background do not block each other. */

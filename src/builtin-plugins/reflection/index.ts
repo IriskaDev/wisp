@@ -778,7 +778,7 @@ export function apply(ctx: Context, config: ReflectionPluginConfig = {}): void {
   );
   const maxStepsPerTurn = clampInt(config.maxStepsPerTurn, DEFAULT_MAX_STEPS_PER_TURN, 1, 16);
   const recentTurnWindow = clampInt(config.recentTurnWindow, DEFAULT_RECENT_TURN_WINDOW, 1, 30);
-  const desiredEffort: ReasoningEffort = config.reasoningEffort ?? 'high';
+  const explicitConfigEffort: ReasoningEffort | null = config.reasoningEffort ?? null;
 
   const slots = new Map<string, ReflectionSlotSpec>();
   const changeListeners = new Set<(event: ReflectionExperimentChangeEvent) => void>();
@@ -858,6 +858,7 @@ export function apply(ctx: Context, config: ReflectionPluginConfig = {}): void {
     const st = getOrCreateState(req.entityId);
     const loopSpec: LoopSpec = {
       loopKind: 'reflection',
+      displayName: '自我复盘',
       commitMode: 'side-effect-only',
       lane: 'background',
       defaultTaskType: 'external',
@@ -1455,9 +1456,13 @@ export function apply(ctx: Context, config: ReflectionPluginConfig = {}): void {
 
     const offPreLlm = scope.ctx.on('step/pre-llm', (stepState: StepPreLlmState) => {
       if (stepState.loopKind !== 'reflection') return stepState;
-      const ceiling = stepState.scope.config.model.params.reasoningEffort;
-      if (ceiling !== 'none') {
-        stepState.reasoningEffort = capReasoningEffort(desiredEffort, ceiling);
+      const params = stepState.scope.config.model.params;
+      if (params.reasoningEffortReflection !== undefined && params.reasoningEffortReflection !== null) {
+        stepState.reasoningEffort = params.reasoningEffortReflection;
+      } else if (explicitConfigEffort !== null) {
+        stepState.reasoningEffort = capReasoningEffort(explicitConfigEffort, params.reasoningEffort);
+      } else {
+        stepState.reasoningEffort = params.reasoningEffort ?? null;
       }
       return stepState;
     });

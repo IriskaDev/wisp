@@ -1,6 +1,6 @@
-# memory：owner 绑定的 SQLite 记忆（Schema v2）
+# memory：owner 绑定的 SQLite 多级索引与本地 ONNX 混合记忆（Schema v5）
 
-> 源码：[`index.ts`](../../src/memory/index.ts)（主线程管理/句柄）、[`worker.ts`](../../src/memory/worker.ts)（SQLite Schema v2 + FTS5/2-gram）、[`tokenizer.ts`](../../src/memory/tokenizer.ts)（确定性中英文分词）、[`session-buffer.ts`](../../src/memory/session-buffer.ts)（游玩高光缓冲）、[`distiller.ts`](../../src/memory/distiller.ts)（离场/分段异步提炼） · 已实现（C4–C6）；纯 `node:sqlite` + 内置 FTS5（含降级），不依赖外部向量库。
+> 源码：[`index.ts`](../../src/memory/index.ts)（主线程管理/句柄/异步向量调度）、[`worker.ts`](../../src/memory/worker.ts)（SQLite Schema v5 + FTS5/2-gram + 本地向量 RRF 融合 + L0/L1/L2 多级索引与归档摘要）、[`embedder.ts`](../../src/memory/embedder.ts)（纯 TS BERT WordPiece 分词 + `onnxruntime-node` 本地 `bge-small-zh-v1.5` 向量引擎）、[`tokenizer.ts`](../../src/memory/tokenizer.ts)（确定性中英文分词）、[`session-buffer.ts`](../../src/memory/session-buffer.ts)（游玩高光缓冲）、[`distiller.ts`](../../src/memory/distiller.ts)（离场/分段异步提炼） · 纯 `node:sqlite` + 内置 FTS5 + 本地 ONNX 向量（零独立向量库进程，离线可平滑降级）。
 
 ## 是什么
 
@@ -111,6 +111,6 @@ Kernel → MemoryStore（一个worker）→ MemoryProvisioner.openHandle(ownerId
 
 ## 目前状态
 
-Schema v2（`episodes`/`profile_kv`/`memory_fts` 与 v1→v2 事务迁移）、三表容量上限 FIFO 淘汰、FTS5/中文 2-gram 三路召回（含无 FTS5 降级）、游玩高光缓冲与异步提炼管线（`SessionMemoryBuffer` + `SessionDistiller`）及存档侧世界功能笔记物理隔离（`play/world-notes.ts`）均已实现。不引入外部向量库、衰减公式或模型自评分。完整实体物理删除尚未实现。
+Schema v5（`facts`/`episodes` 新增 `topic`/`title`/`tags_json`、`memory_digests` 主题与超限自动滚动归档摘要、`memory_embeddings` 本地向量 BLOB 存储，兼容 v1/v2/v3/v4 原地事务迁移）、L0 记忆主题目录 → L1 混合召回（FTS5 + 本地 `Xenova/bge-small-zh-v1.5` ONNX 向量 RRF 融合）→ L2 `read_memory_detail` 精确展开与来源对话溯源均已实现。不依赖独立向量库进程，向量引擎不可用或未缓存时平滑降级为 FTS5/2-gram。
 
-验证：`v4-handle-isolation.mjs`（含编译/运行反例）、`v10-sqlite-worker.mjs`、`ownership-isolation.mjs`、`memory-v2-migration.mjs`（C50）、`memory-v2-recall.mjs`（C51）、`memory-session-distill.mjs`（C52）、`companion-cross-scene-e2e.mjs`（C53）。设计依据：[`arch-final.md`](../arch-final.md) §3。
+验证：`v4-handle-isolation.mjs`（含编译/运行反例）、`v10-sqlite-worker.mjs`、`ownership-isolation.mjs`、`memory-v2-migration.mjs`（C50）、`memory-v2-recall.mjs`（C51）、`memory-session-distill.mjs`（C52）、`companion-cross-scene-e2e.mjs`（C53）、`memory-multilevel-hybrid.mjs`（MK33）。设计依据：[`arch-final.md`](../arch-final.md) §3。

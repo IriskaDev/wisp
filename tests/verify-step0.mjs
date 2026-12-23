@@ -725,6 +725,30 @@ const SUITES = [
       '桌面端插件化 Provider 界面与鉴权：4 条窄 IPC 与 7 顶层键、authUrl 严格 https、动态协议下拉、两阶段非阻塞登录轮询与停表、零 innerHTML、E4 不变量',
     basis: '插件化 LLM Provider（Task 2 桌面端 UI）',
   },
+  {
+    id: 'MK31',
+    tier: 'fast',
+    pool: 'parallel',
+    script: 'tests/multimodal-tool-images.mjs',
+    title:
+      '多模态视觉通道：OpenAI(deepseek-flash)/Anthropic 图像序列化、纯文本模型自动降级、工具 attachImages 临时视觉帧传递与旧帧自动释放、零长期记忆/遥测泄漏',
+  },
+  {
+    id: 'MK32',
+    tier: 'fast',
+    pool: 'parallel',
+    script: 'tests/live-trace-streaming.mjs',
+    title:
+      '实时思绪流与流式思考/工具调用：OpenAI/Anthropic 增量 SSE、ui_say 部分字段提取、LiveTraceHub 三轨分流与脱敏、白名单投影、主聊天折叠块与思绪面板渲染',
+  },
+  {
+    id: 'MK33',
+    tier: 'fast',
+    pool: 'parallel',
+    script: 'tests/memory-multilevel-hybrid.mjs',
+    title:
+      '个人记忆多级索引（L0 目录/L1 混合检索/L2 精确展开与来源溯源）、超限自动滚动归档摘要、WordPiece 分词与本地 ONNX 向量 RRF 融合召回',
+  },
 ];
 
 const startedAt = new Date();

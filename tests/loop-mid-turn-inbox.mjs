@@ -114,7 +114,7 @@ async function waitUntil(predicate, timeoutMs = 5000, label = 'condition') {
 function makePersona(name) {
   const files = {
     'IDENTITY.md': `我是${name}，运行在 wisp 微内核里的测试伙伴。`,
-    'CONDUCT.md': '如实表达，不编造记忆，遵守安全边界。',
+    'SAFETY.md': '如实表达，不编造记忆，遵守安全边界。',
     'SPEECH_STYLE.md': '简洁自然。',
     'RELATIONSHIPS.md': '用户是长期相伴的朋友。',
   };
@@ -123,7 +123,7 @@ function makePersona(name) {
     fingerprint: `sha256:${'a'.repeat(64)}`,
     bytes: {
       'IDENTITY.md': Buffer.byteLength(files['IDENTITY.md'], 'utf8'),
-      'CONDUCT.md': Buffer.byteLength(files['CONDUCT.md'], 'utf8'),
+      'SAFETY.md': Buffer.byteLength(files['SAFETY.md'], 'utf8'),
       'SPEECH_STYLE.md': Buffer.byteLength(files['SPEECH_STYLE.md'], 'utf8'),
       'RELATIONSHIPS.md': Buffer.byteLength(files['RELATIONSHIPS.md'], 'utf8'),
     },

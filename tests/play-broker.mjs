@@ -648,7 +648,15 @@ await check('restore \u5bf9 in-world \u4e14 rejoinOnRestart \u7684\u5b58\u6863\u
     const { facade, calls } = makeFakeFacade({ joinables: [makeJoinable()], live: false });
     const broker = new PlayBroker({ facade, saves, presence, now: () => Date.now() });
 
-    const { saveKey, pluginId, worldKey } = await seedSave(saves, 'e1');
+    const { saveKey, pluginId, worldKey } = await seedSave(saves, 'e1', {
+      policy: {
+        followUser: 'prefer',
+        allowSelfInitiatedJoin: true,
+        rejoinOnRestart: true,
+        joinCooldownMs: 0,
+        maxFailStreak: 3,
+      },
+    });
     await broker.performJoin('e1', { offerId: 'x', pluginId, saveKey, worldKey, replaceCurrent: false });
     const bindsAfterJoin = calls.bind;
 
@@ -968,6 +976,83 @@ await check('play.join \u63a7\u5236\u9762\uff1a\u6210\u529f\u5165\u573a\u8fd4\u5
 
     const after = await saves.read('e1', 'p-mc', 'test-game', 'p-0123456789abcdef');
     assert.strictEqual(after.save.current.state, 'idle');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+await check('reconcileStaleOnStartup 将重启遗留的 in-world 存档重置为 idle 且绝不自动进服', async () => {
+  const dir = await freshDir();
+  try {
+    const saves = new PlaySaveStore({ dataDir: dir });
+    const presence = new UserPresence({ dataDir: dir });
+    const { facade, calls } = makeFakeFacade({ joinables: [makeJoinable()], live: false });
+    const broker = new PlayBroker({ facade, saves, presence, now: () => Date.now() });
+
+    const { saveKey, pluginId, worldKey } = await seedSave(saves, 'e1', {
+      policy: {
+        followUser: 'prefer',
+        allowSelfInitiatedJoin: true,
+        rejoinOnRestart: true,
+        joinCooldownMs: 0,
+        maxFailStreak: 3,
+      },
+    });
+    await broker.performJoin('e1', { offerId: 'x', pluginId, saveKey, worldKey, replaceCurrent: false });
+    const bindsBefore = calls.bind;
+
+    const rec = await broker.reconcileStaleOnStartup('e1');
+    assert.strictEqual(rec.reset, 1, '应重置 1 份陈旧 in-world 存档');
+    assert.strictEqual(calls.bind, bindsBefore, '启动核对绝不可自动 bindBody 进服');
+
+    const after = await saves.read('e1', pluginId, 'test-game', saveKey);
+    assert.strictEqual(after.save.current.state, 'idle', '重置后存档应为 idle');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+await check('play.join(useKnownWorld=true) 自动解析位置入场：优先 presence，过期后回退历史已知世界，无世界报 no-known-world', async () => {
+  const dir = await freshDir();
+  try {
+    const saves = new PlaySaveStore({ dataDir: dir });
+    let nowMs = Date.parse('2026-12-14T00:00:00Z');
+    const presence = new UserPresence({ dataDir: dir, now: () => nowMs });
+    const profile = new UserProfile({ dataDir: dir });
+    const { facade } = makeFakeFacade({ joinables: [makeJoinable()] });
+    const broker = new PlayBroker({ facade, saves, presence, now: () => nowMs });
+    const h = makePlayControlHandlers({
+      presence,
+      saves,
+      profile,
+      broker,
+      entityExists: () => true,
+    });
+
+    // 1) 无 presence 且无历史世界 -> no-known-world
+    const noWorld = await h.get('play.join')({ entityId: 'e-fresh', useKnownWorld: true });
+    assert.strictEqual(noWorld.ok, false);
+    assert.strictEqual(noWorld.reason, 'no-known-world');
+
+    // 2) 上报 presence 后，一键进入成功并带上 label
+    await seedJoinableSave(saves, 'e1');
+    await presence.report({
+      pluginId: 'p-mc',
+      address: ADDR,
+      addressDigest: 'wk-presence-test',
+      label: '测试世界A',
+      source: 'control-report',
+      ttlMs: 1000,
+    });
+    const j1 = await h.get('play.join')({ entityId: 'e1', useKnownWorld: true });
+    assert.strictEqual(j1.ok, true, `应通过 presence 进入成功: ${JSON.stringify(j1)}`);
+    assert.strictEqual(j1.worldLabel, '测试世界A');
+
+    // 3) 退出后让 presence 过期，仍能回退到存档里的已知世界且不受 60s 冷却阻拦
+    await h.get('play.leave')({ entityId: 'e1' });
+    nowMs += 5000;
+    const j2 = await h.get('play.join')({ entityId: 'e1', useKnownWorld: true });
+    assert.strictEqual(j2.ok, true, `presence 过期后应回退到实体历史已知世界并绕过冷却: ${JSON.stringify(j2)}`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

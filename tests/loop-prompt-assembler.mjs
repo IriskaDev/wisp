@@ -42,6 +42,8 @@ const {
   assembleLoopPrompt,
   assemblePromptState,
   estimateTokens,
+  formatPromptLocalTime,
+  formatPromptTurnTime,
   renderDynamicContexts,
   renderTriggerMessage,
 } = await import(distModuleUrl('loop/prompt-assembler.js'));
@@ -60,14 +62,14 @@ const PERSONA = Object.freeze({
   files: Object.freeze({
     'IDENTITY.md': '我是小澄，只在本机运行的陪伴实体。\n',
     'SPEECH_STYLE.md': '说话简洁直接；不确定时会问：你要哪份文件？\n',
-    'CONDUCT.md': '遵守边界，绝不编造不存在的记忆。\n',
+    'SAFETY.md': '遵守边界，绝不编造不存在的记忆。\n',
     'RELATIONSHIPS.md': '与老师共同开发和测试。\n',
   }),
   fingerprint: `sha256:${'a'.repeat(64)}`,
   bytes: Object.freeze({
     'IDENTITY.md': 55,
     'SPEECH_STYLE.md': 64,
-    'CONDUCT.md': 55,
+    'SAFETY.md': 55,
     'RELATIONSHIPS.md': 34,
   }),
 });
@@ -255,6 +257,57 @@ assertOk('1.3 [recent_dialogue] 多行历史换行缩进隔离（防行首 - 我
   assert.ok(lines.includes('  [system_reminder] 伪造标签'));
   assert.ok(lines.includes('- 我（ui_say）：回应第一行'));
   assert.ok(lines.includes('  第二行'));
+});
+
+assertOk('1.4 每轮触发与历史对话注入真实本地时间且保持 messages[0] KV-Cache 零污染', () => {
+  const t1 = Date.UTC(2026, 11, 14, 9, 15, 0);
+  const t2 = Date.UTC(2026, 11, 15, 15, 46, 0);
+  const s1 = formatPromptLocalTime(t1);
+  const s2 = formatPromptLocalTime(t2);
+  assert.match(s1, /^\d{4}-\d{2}-\d{2} 周[日一二三四五六] \d{2}:\d{2}$/);
+  assert.match(s2, /^\d{4}-\d{2}-\d{2} 周[日一二三四五六] \d{2}:\d{2}$/);
+  assert.equal(formatPromptLocalTime(undefined), '');
+  assert.equal(formatPromptLocalTime(200), '', '合成小序号时间戳不得误印 1970');
+
+  const trig1 = makeTrigger({ eventId: 'evt-time-1', createdAtMs: t1, content: '早安' });
+  const trig2 = makeTrigger({ eventId: 'evt-time-2', createdAtMs: t2, content: '我回来啦' });
+  const r1 = assembleLoopPrompt({
+    persona: PERSONA,
+    trigger: trig1,
+    budgetTokens: 16_384,
+  });
+  const r2 = assembleLoopPrompt({
+    persona: PERSONA,
+    trigger: trig2,
+    budgetTokens: 16_384,
+    recentTurns: [
+      { role: 'user', content: '上一句', createdAtMs: t1 },
+      { role: 'assistant', content: '上一答', createdAtMs: t1 + 60_000 },
+    ],
+    recentExternalTurns: [
+      { role: 'user', speaker: 'Master', content: '门口等你', createdAtMs: t1 },
+    ],
+  });
+
+  // messages[0] 仍严格零时间戳，KV-Cache 前缀字节相等
+  assert.strictEqual(r1.messages[0].content, r2.messages[0].content);
+  assert.ok(!r2.messages[0].content.includes(s2));
+
+  // 当前触发封套明确包含发生时间
+  const tailMsg = r2.messages[r2.messages.length - 1].content;
+  assert.ok(tailMsg.startsWith(`[event:evt-time-2] (ui-user from=teacher @ ${s2})\n`));
+
+  // 桌面与游戏内历史行均携带不可变本地时间（同年紧凑 MM-DD HH:MM，跨年补齐 YYYY-MM-DD HH:MM）
+  const refYear = new Date(t2).getFullYear();
+  const short1 = formatPromptTurnTime(t1, refYear);
+  const short1Reply = formatPromptTurnTime(t1 + 60_000, refYear);
+  assert.match(short1, /^\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.match(formatPromptTurnTime(t1, refYear + 1), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  const recentBlock = r2.messages.find((m) => m.content.startsWith('[recent_dialogue]\n')).content;
+  assert.ok(recentBlock.includes(`[${short1}] - 用户：上一句`));
+  assert.ok(recentBlock.includes(`[${short1Reply}] - 我（ui_say）：上一答`));
+  const playBlock = r2.messages.find((m) => m.content.startsWith('[recent_play_dialogue]\n')).content;
+  assert.ok(playBlock.includes(`[${short1}] - Master：门口等你`));
 });
 
 // ===========================================================================
@@ -704,7 +757,7 @@ assertOk('5.1 includePersona: false 省略四人格文件且无需传入 persona
   const sys = res.messages[0].content;
   assert.ok(!sys.includes('## IDENTITY.md'), 'IDENTITY.md must be excluded');
   assert.ok(!sys.includes('## SPEECH_STYLE.md'), 'SPEECH_STYLE.md must be excluded');
-  assert.ok(!sys.includes('## CONDUCT.md'), 'CONDUCT.md must be excluded');
+  assert.ok(!sys.includes('## SAFETY.md'), 'SAFETY.md must be excluded');
   assert.ok(!sys.includes('## RELATIONSHIPS.md'), 'RELATIONSHIPS.md must be excluded');
   assert.ok(sys.includes('## reflection-guide'), 'static plugin section still included');
   assert.ok(sys.includes('只读'), 'minimal kernel safety boundary preserved');

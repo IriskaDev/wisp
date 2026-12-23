@@ -20,6 +20,7 @@ import type {
   GatePhase,
   GateView,
   Json,
+  LlmImagePart,
   LoopKind,
   ToolCall,
   ToolDefinition,
@@ -70,6 +71,10 @@ export interface ToolBatchExecutionOptions {
   readonly allowedToolNames?: ReadonlySet<string>;
   /** Optional `EntityScope` used to evaluate `ctx.tools.restrict()` predicates at execution time. */
   readonly scope?: EntityScope;
+  /** Optional read-only telemetry hook fired right before a tool call begins executing. */
+  readonly onToolStart?: (call: ToolCall) => void;
+  /** Optional read-only telemetry hook fired right after a tool call finishes executing. */
+  readonly onToolEnd?: (call: ToolCall, result: ToolExecutionResult) => void;
 }
 
 /** Check whether a tool with the given loops declaration is visible/executable in loopKind. */
@@ -163,11 +168,54 @@ function formatDecisionDenial(decision: Extract<ToolGuardDecision, { readonly al
   return `[${code}] ${reason}`;
 }
 
+const MAX_TOOL_ATTACHED_IMAGES = 4;
+const MAX_TOOL_IMAGE_BASE64_CHARS = 3_500_000;
+const ALLOWED_IMAGE_MIME_TYPES = new Set<string>(['image/png', 'image/jpeg', 'image/webp']);
+
+function sanitizeAttachedImage(raw: LlmImagePart): LlmImagePart | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  if (raw.type !== 'image') return null;
+  if (typeof raw.mimeType !== 'string' || !ALLOWED_IMAGE_MIME_TYPES.has(raw.mimeType)) return null;
+  if (typeof raw.base64 !== 'string') return null;
+  const trimmed = raw.base64.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_TOOL_IMAGE_BASE64_CHARS) return null;
+  return {
+    type: 'image',
+    mimeType: raw.mimeType,
+    base64: trimmed,
+    ...(typeof raw.altText === 'string' && raw.altText.trim() !== ''
+      ? { altText: raw.altText.trim().slice(0, 240) }
+      : {}),
+    ...(raw.detail === 'low' || raw.detail === 'high' || raw.detail === 'auto'
+      ? { detail: raw.detail }
+      : {}),
+  };
+}
+
+export const DEFAULT_MAX_TOOL_RESULT_CHARS = 24_000;
+
+/** Trim oversized single tool results with Unicode-safe code point slicing to guard KV-cache budget. */
+export function truncateOversizedToolResult(
+  content: string,
+  maxChars = DEFAULT_MAX_TOOL_RESULT_CHARS,
+): string {
+  const points = Array.from(content);
+  if (points.length <= maxChars) return content;
+  const headChars = Math.floor(maxChars * 0.5);
+  const tailChars = Math.floor(maxChars * 0.33);
+  const omitted = points.length - headChars - tailChars;
+  if (omitted <= 0) return content;
+  const head = points.slice(0, headChars).join('');
+  const tail = tailChars > 0 ? points.slice(points.length - tailChars).join('') : '';
+  return `${head}\n\n[... 工具输出过长，已省略中间 ${omitted} 字符；如需细节请缩小查询范围或分段读取 ...]\n\n${tail}`;
+}
+
 function buildResult(
   call: ToolCall,
   content: string,
   isError: boolean,
   presentationMeta?: Json,
+  images?: readonly LlmImagePart[],
 ): ToolExecutionResult {
   return {
     callId: call.callId,
@@ -175,6 +223,7 @@ function buildResult(
     content,
     isError,
     ...(presentationMeta !== undefined ? { presentationMeta } : {}),
+    ...(images !== undefined && images.length > 0 ? { images } : {}),
   };
 }
 
@@ -359,11 +408,26 @@ export async function executeToolCall(
   let value: Json | undefined;
   let content = '';
   let presentationMeta: Json | undefined;
+  const attachedImages: LlmImagePart[] = [];
+
+  const callExec: ToolExecContext = {
+    ...exec,
+    attachImages(images) {
+      if (!Array.isArray(images)) return;
+      for (const raw of images) {
+        if (attachedImages.length >= MAX_TOOL_ATTACHED_IMAGES) break;
+        const clean = sanitizeAttachedImage(raw);
+        if (clean !== null) {
+          attachedImages.push(clean);
+        }
+      }
+    },
+  };
 
   let execState: ToolExecState = {
     tool: metadata,
     args: effectiveArgs,
-    exec,
+    exec: callExec,
     handled: false,
   };
 
@@ -407,7 +471,7 @@ export async function executeToolCall(
       }
     }
   } else if (!execStageFailed) {
-    const outcome = await invokeWithTimeout(definition, metadata, effectiveArgs, exec);
+    const outcome = await invokeWithTimeout(definition, metadata, effectiveArgs, callExec);
     if (!outcome.ok) {
       isError = true;
       content = outcome.errorContent;
@@ -445,11 +509,12 @@ export async function executeToolCall(
   let postState: ToolPostExecState = {
     tool: metadata,
     args: effectiveArgs,
-    exec,
+    exec: callExec,
     content,
     isError,
     ...(value !== undefined ? { value } : {}),
     ...(presentationMeta !== undefined ? { presentationMeta } : {}),
+    ...(attachedImages.length > 0 ? { images: Object.freeze([...attachedImages]) } : {}),
   };
 
   try {
@@ -458,9 +523,18 @@ export async function executeToolCall(
     dispatchCtx.logger.error(err);
   }
 
-  const finalContent = postState.content;
+  const finalContent =
+    call.name !== 'vfs_read' && postState.content.length > DEFAULT_MAX_TOOL_RESULT_CHARS
+      ? truncateOversizedToolResult(postState.content)
+      : postState.content;
   const finalIsError = postState.isError;
   const finalPresentationMeta = postState.presentationMeta;
+  const finalImages =
+    postState.images !== undefined && postState.images.length > 0
+      ? postState.images
+      : attachedImages.length > 0
+        ? Object.freeze([...attachedImages])
+        : undefined;
 
   // -------------------------------------------------------------------------
   // Stage 6: tools/result emission
@@ -476,7 +550,7 @@ export async function executeToolCall(
     finalPresentationMeta,
   );
 
-  return buildResult(call, finalContent, finalIsError, finalPresentationMeta);
+  return buildResult(call, finalContent, finalIsError, finalPresentationMeta, finalImages);
 }
 
 type InvokeOutcome =
@@ -520,6 +594,13 @@ async function invokeWithTimeout(
     recordExternalSpeech(entry) {
       exec.recordExternalSpeech(entry);
     },
+    ...(exec.attachImages !== undefined
+      ? {
+          attachImages(images: readonly LlmImagePart[]) {
+            exec.attachImages?.(images);
+          },
+        }
+      : {}),
   };
 
   let timedOut = false;
@@ -613,6 +694,13 @@ export async function executeToolBatch(
     recordExternalSpeech(entry) {
       rawExec.recordExternalSpeech(entry);
     },
+    ...(rawExec.attachImages !== undefined
+      ? {
+          attachImages(images: readonly LlmImagePart[]) {
+            rawExec.attachImages?.(images);
+          },
+        }
+      : {}),
   });
 
   const makeSkippedResult = (
@@ -667,17 +755,38 @@ export async function executeToolBatch(
       }
 
       const runResults = await Promise.all(
-        run.map((item) => {
+        run.map(async (item) => {
           if (item.exec.signal.aborted) {
-            return Promise.resolve(makeSkippedResult(item.call, item.exec, 'aborted'));
+            return makeSkippedResult(item.call, item.exec, 'aborted');
           }
-          return executeToolCall(resolver, dispatchCtx, item.call, item.exec, options);
+          try {
+            options?.onToolStart?.(item.call);
+          } catch {
+            /* 观测回调异常不影响工具执行 */
+          }
+          const res = await executeToolCall(resolver, dispatchCtx, item.call, item.exec, options);
+          try {
+            options?.onToolEnd?.(item.call, res);
+          } catch {
+            /* 观测回调异常不影响工具执行 */
+          }
+          return res;
         }),
       );
       results.push(...runResults);
       index = nextIndex;
     } else {
+      try {
+        options?.onToolStart?.(call);
+      } catch {
+        /* 观测回调异常不影响工具执行 */
+      }
       const result = await executeToolCall(resolver, dispatchCtx, call, firstExec, options);
+      try {
+        options?.onToolEnd?.(call, result);
+      } catch {
+        /* 观测回调异常不影响工具执行 */
+      }
       results.push(result);
       index += 1;
     }

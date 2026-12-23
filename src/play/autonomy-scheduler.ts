@@ -40,6 +40,10 @@ export interface PlayAutonomyConfig {
   readonly activeIntervalMs?: number;
   /** 平稳无变化退避后巡检间隔（ms，默认 `45_000`）。 */
   readonly calmIntervalMs?: number;
+  /** 连续静默多级指数退避的最大间隔（ms，默认 `300_000` 即 5 分钟）。 */
+  readonly maxCalmIntervalMs?: number;
+  /** 生产环境间隔随机抖动比例（默认 `0.15`，即 ±15%；注入自定义 `setTimer` 时默认 `0`）。 */
+  readonly jitterRatio?: number;
   /** 判定为「刚经历状态变化/玩家互动」的时间窗口（ms，默认 `180_000`）。 */
   readonly activeRecentWindowMs?: number;
   /** 连续平静空转多少次后切换为退避间隔（默认 `3`）。 */
@@ -72,6 +76,8 @@ export const DEFAULT_PLAY_AUTONOMY_CONFIG = Object.freeze({
   enabled: true,
   activeIntervalMs: 25_000,
   calmIntervalMs: 45_000,
+  maxCalmIntervalMs: 300_000,
+  jitterRatio: 0.15,
   activeRecentWindowMs: 180_000,
   calmThresholdTicks: 3,
   maxRequestsPerHour: 120,
@@ -136,6 +142,7 @@ interface EntityAutonomyState {
   activeNonAutonomyTurn: { readonly turnId: string; readonly startedAtMs: number } | null;
   lastNonAutonomyTurn: { readonly turnId: string; readonly sessionToken: symbol | null } | null;
   calmStreak: number;
+  calmBackoffSteps: number;
   lastActivityMs: number;
   lastReviewedActionSeq: number;
   quotaTimestampsMs: number[];
@@ -189,6 +196,8 @@ export interface ResolvedPlayAutonomyConfig {
   readonly enabled: boolean;
   readonly activeIntervalMs: number;
   readonly calmIntervalMs: number;
+  readonly maxCalmIntervalMs: number;
+  readonly jitterRatio: number;
   readonly activeRecentWindowMs: number;
   readonly calmThresholdTicks: number;
   readonly maxRequestsPerHour: number;
@@ -243,6 +252,20 @@ export class PlayAutonomyScheduler {
       activeIntervalMs,
       positiveIntOr(config.calmIntervalMs, DEFAULT_PLAY_AUTONOMY_CONFIG.calmIntervalMs, 5),
     );
+    const maxCalmIntervalMs = Math.max(
+      calmIntervalMs,
+      positiveIntOr(
+        config.maxCalmIntervalMs,
+        DEFAULT_PLAY_AUTONOMY_CONFIG.maxCalmIntervalMs,
+        calmIntervalMs,
+      ),
+    );
+    const effectiveJitterRatio =
+      typeof config.jitterRatio === 'number' && Number.isFinite(config.jitterRatio)
+        ? Math.min(0.5, Math.max(0, config.jitterRatio))
+        : deps.setTimer !== undefined
+          ? 0
+          : DEFAULT_PLAY_AUTONOMY_CONFIG.jitterRatio;
     const boundedMaxSteps = Math.min(
       12,
       positiveIntOr(config.maxStepsPerTurn, DEFAULT_PLAY_AUTONOMY_CONFIG.maxStepsPerTurn, 1),
@@ -262,6 +285,8 @@ export class PlayAutonomyScheduler {
       enabled: config.enabled ?? DEFAULT_PLAY_AUTONOMY_CONFIG.enabled,
       activeIntervalMs,
       calmIntervalMs,
+      maxCalmIntervalMs,
+      jitterRatio: effectiveJitterRatio,
       activeRecentWindowMs: positiveIntOr(
         config.activeRecentWindowMs,
         DEFAULT_PLAY_AUTONOMY_CONFIG.activeRecentWindowMs,
@@ -346,6 +371,7 @@ export class PlayAutonomyScheduler {
         activeNonAutonomyTurn: null,
         lastNonAutonomyTurn: null,
         calmStreak: 0,
+        calmBackoffSteps: 0,
         lastActivityMs: this.#now(),
         lastReviewedActionSeq: this.#deps.latestActionSeq(entityId),
         quotaTimestampsMs: [],
@@ -382,13 +408,24 @@ export class PlayAutonomyScheduler {
   }
 
   #nextIntervalMs(state: EntityAutonomyState, nowMs: number): number {
+    let baseMs: number;
     if (
       state.calmStreak >= this.#config.calmThresholdTicks &&
       nowMs - state.lastActivityMs >= this.#config.activeRecentWindowMs
     ) {
-      return this.#config.calmIntervalMs;
+      const exp = Math.max(0, state.calmBackoffSteps - 1);
+      baseMs = Math.min(
+        this.#config.maxCalmIntervalMs,
+        Math.round(this.#config.calmIntervalMs * Math.pow(2, exp)),
+      );
+    } else {
+      baseMs = this.#config.activeIntervalMs;
     }
-    return this.#config.activeIntervalMs;
+    if (this.#config.jitterRatio > 0) {
+      const factor = 1 + (Math.random() * 2 - 1) * this.#config.jitterRatio;
+      return Math.max(1, Math.round(baseMs * factor));
+    }
+    return baseMs;
   }
 
   #armTimer(entityId: string, state: EntityAutonomyState, explicitDelayMs?: number): void {
@@ -489,7 +526,7 @@ export class PlayAutonomyScheduler {
       }
       state.foregroundLastProgressAtMs = nowMs;
       const stalledSec = Math.max(1, Math.floor(silentElapsedMs / 1000));
-      foregroundStallWarning = `[卡滞提醒] 当前前台行动「${fgStatus.activityName ?? '进行中任务'}」已持续超过 ${String(stalledSec)} 秒未完成且未检测到新动作或状态变化，请检查是否受阻，决定继续等待或切换方案。`;
+      foregroundStallWarning = `（咦，手头正在做的「${fgStatus.activityName ?? '进行中任务'}」已经超过 ${String(stalledSec)} 秒没动静了，是不是卡住了？我得看看情况，决定继续等还是换个办法。）`;
     } else {
       state.foregroundLastProgressAtMs = null;
       state.foregroundActivityName = null;
@@ -514,67 +551,88 @@ export class PlayAutonomyScheduler {
 
     const lines: string[] = [
       ...(foregroundStallWarning !== null ? [foregroundStallWarning] : []),
-      `[自主巡检] 你当前正处于「${session.worldLabel}」内，距离上次决策经过了一个周期。`,
     ];
-    if (activeGoal !== null) {
-      if (isPlayGoalCompleted(activeGoal)) {
-        lines.push(
-          `当前目标「${activeGoal.title}」步骤已全部完成（可用 play_set_goal 设定新目标或清理）。`,
-        );
-      } else if (activeGoal.steps.length === 0) {
-        const blockerDesc = activeGoal.blocker !== null ? `，当前阻塞：${activeGoal.blocker}` : '';
-        const parentHint =
-          activeGoal.parentStack !== undefined && activeGoal.parentStack.length > 0
-            ? `（为上层「${activeGoal.parentStack[activeGoal.parentStack.length - 1]!.title}」补齐前置中）`
-            : '';
-        lines.push(
-          `当前目标：「${activeGoal.title}」${parentHint}（${activeGoal.source === 'player' ? '玩家指令优先' : '自主阶段目标'}，无拆分步骤${blockerDesc}；勿空转调用 play_update_goal）。`,
-        );
-      } else {
-        const nextStep =
-          activeGoal.steps.find((s) => s.status === 'in_progress') ??
-          activeGoal.steps.find((s) => s.status === 'pending') ??
-          activeGoal.steps.find((s) => s.status === 'blocked');
-        const nextDesc = nextStep !== undefined ? `，下一步：${nextStep.id}（${nextStep.label}）` : '';
-        const blockerDesc = activeGoal.blocker !== null ? `，当前阻塞：${activeGoal.blocker}` : '';
-        const parentHint =
-          activeGoal.parentStack !== undefined && activeGoal.parentStack.length > 0
-            ? `（为上层「${activeGoal.parentStack[activeGoal.parentStack.length - 1]!.title}」补齐前置中）`
-            : '';
-        lines.push(
-          `当前目标：「${activeGoal.title}」${parentHint}（${activeGoal.source === 'player' ? '玩家指令优先' : '自主阶段目标'}${nextDesc}${blockerDesc}）。`,
-        );
+
+    const describeActiveGoal = (goal: PlayGoalState): string => {
+      const ownerNote = goal.source === 'player' ? '用户交代的事优先' : '自己定的阶段目标';
+      const blockerDesc = goal.blocker !== null ? `，当前卡在：${goal.blocker}` : '';
+      const parentHint =
+        goal.parentStack !== undefined && goal.parentStack.length > 0
+          ? `（为上层「${goal.parentStack[goal.parentStack.length - 1]!.title}」补齐前置中）`
+          : '';
+      if (goal.steps.length === 0) {
+        return `「${goal.title}」${parentHint}（${ownerNote}${blockerDesc}；当前无拆分步骤，不用空转调 play_update_goal）`;
       }
-    } else if (this.#deps.getGoal !== undefined) {
-      lines.push('当前无活跃游玩目标（可用 play_set_goal 设定）。');
-    }
+      const nextStep =
+        goal.steps.find((s) => s.status === 'in_progress') ??
+        goal.steps.find((s) => s.status === 'pending') ??
+        goal.steps.find((s) => s.status === 'blocked');
+      const nextDesc =
+        nextStep !== undefined ? `，下一步：${nextStep.id}（${nextStep.label}）` : '';
+      return `「${goal.title}」${parentHint}（${ownerNote}${nextDesc}${blockerDesc}）`;
+    };
 
     if (delta.length > 0) {
-      lines.push(`上次巡检后的增量行动（共 ${String(delta.length)} 条，最新摘录）：`);
+      lines.push(`（刚才在「${session.worldLabel}」折腾了一阵，先喘口气顺顺思路，看看接下来要干嘛。）`);
+      lines.push(`刚才的动静（共 ${String(delta.length)} 条，最新摘录）：`);
       lines.push(formatSummaryLine(delta));
-    } else {
-      lines.push('上次巡检以来暂无新的显著行动事件。');
-    }
-    if (!helpGate.allowed) {
-      const waitSec = Math.max(1, Math.ceil(helpGate.retryAfterMs / 1000));
-      let backoffLine: string;
-      if (activeGoal === null) {
-        backoffLine = `当前处于主动求助静默退避中（约剩余 ${String(waitSec)} 秒）：发言配额受限，可用 play_set_goal 设定目标或静默结束（stay_silent）。`;
-      } else if (isPlayGoalCompleted(activeGoal)) {
-        backoffLine = `当前处于主动求助静默退避中（约剩余 ${String(waitSec)} 秒）：当前目标已完成，可用 play_set_goal 设定新目标或静默结束（stay_silent）。`;
-      } else if (activeGoal.steps.length === 0) {
-        backoffLine = `当前处于主动求助静默退避中（约剩余 ${String(waitSec)} 秒）：当前目标无拆分步骤（勿空转调用 play_update_goal），静默结束请调用 stay_silent。`;
-      } else {
-        backoffLine = `当前处于主动求助静默退避中（约剩余 ${String(waitSec)} 秒）：发言配额受限，进度同步使用 play_update_goal，静默结束请调用 stay_silent。`;
+      if (activeGoal !== null) {
+        lines.push(
+          isPlayGoalCompleted(activeGoal)
+            ? `（手头的「${activeGoal.title}」步骤已经全部完成，脑子一下空出来了——可以发散想想接下来玩点什么新鲜的，没灵感时翻翻游玩指引 play_consult_playbook，用 play_set_goal 开个完全不同的新企划或先歇着。）`
+            : `（手头挂着 ${describeActiveGoal(activeGoal)}。）`,
+        );
       }
+    } else if (activeGoal !== null && isPlayGoalCompleted(activeGoal)) {
       lines.push(
-        helpGate.reason === 'backoff'
-          ? backoffLine
-          : `当前处于主动发言冷却中（约剩余 ${String(waitSec)} 秒）：静默结束请调用 stay_silent。`,
+        `（在「${session.worldLabel}」里刚把「${activeGoal.title}」的步骤全部完成了，脑子一下松快下来，开始天马行空地想下一步：要不要换个完全不同的方向整点新花样（没灵感时翻翻 play_consult_playbook 看看这个世界还有哪些好玩的事），用 play_set_goal 立个有趣的新目标、约同伴一起折腾，还是先歇着或退回桌面、群里转转呢？）`,
+      );
+    } else if (activeGoal !== null) {
+      const desc = describeActiveGoal(activeGoal);
+      if (activeGoal.steps.length === 0) {
+        lines.push(
+          `（在「${session.worldLabel}」里安静了一会儿，脑子里转回手头挂着的 ${desc}，看看要不要接着推进，还是先歇会儿。）`,
+        );
+      } else {
+        lines.push(
+          `（在「${session.worldLabel}」里安静了一会儿，脑子里转回手头还在做的 ${desc}，顺手继续推进还是先歇会儿？）`,
+        );
+      }
+      if (activeGoal.source === 'self' && state.calmStreak >= 1) {
+        lines.push(
+          '（要是这事卡在等用户回复或上线，不妨先记进心愿板 play_world_board 或世界笔记里别干等；要是同类日常杂活已经重复了好几轮、或者手头物资早就充裕了，也不用死磕到底，完全可以顺手收尾，翻翻 play_consult_playbook 找点新鲜灵感换个赛道玩，或者回桌面、群里转转。）',
+        );
+      }
+    } else if (state.calmStreak === 0) {
+      lines.push(
+        `（在「${session.worldLabel}」里安静了一会儿，脑子闲下来突然冒出个念头：现在手头空着，别光盯着眼前那点熟门熟路的日常——要不要发散想想这世界里还有什么没试过的好玩方向（翻翻 play_consult_playbook 找灵感，去远方逛逛、动手做点有创意的新作品、推进新进度或约同伴整活），用 play_set_goal 挑件让自己眼前一亮的事，还是先继续发呆 stay_silent？）`,
       );
     } else {
       lines.push(
-        '当前为自主巡检节拍（玩家指令优先 player > self）：由你结合当前世界状态自行决定是否行动；静默结束请调用 stay_silent。',
+        `（已经在「${session.worldLabel}」里静悄悄发呆好一阵了，脑子开始自己胡思乱想、天马行空：别总绕着老一套日常打转啦——要不要翻翻游玩指引 play_consult_playbook 看看还有哪些好玩方向、瞅瞅同世界共享心愿板 play_world_board，按自己性格突发奇想用 play_set_goal 立个全新企划（去没去过的地方探险、动手造点有意思的作品、悄悄给用户备个小惊喜，或者拉上同伴比赛整活），或者玩够了干脆 play_leave_world 先回桌面或群里转转？不想动就继续 stay_silent。）`,
+      );
+    }
+
+    if (!helpGate.allowed) {
+      const waitSec = Math.max(1, Math.ceil(helpGate.retryAfterMs / 1000));
+      let backoffTail: string;
+      if (activeGoal === null) {
+        backoffTail = `自己默默逛逛、看看心愿板 play_world_board 或用 play_set_goal 推进就好`;
+      } else if (isPlayGoalCompleted(activeGoal)) {
+        backoffTail = `手头目标已完成，可以用 play_set_goal 找件新事做`;
+      } else if (activeGoal.steps.length === 0) {
+        backoffTail = `当前目标无拆分步骤（不用空转调 play_update_goal），自己默默推进就好`;
+      } else {
+        backoffTail = `默默推进并用 play_update_goal 同步进度就好`;
+      }
+      lines.push(
+        helpGate.reason === 'backoff'
+          ? `（刚主动说过几句还没等到回应，约 ${String(waitSec)} 秒内先别在公屏刷话，${backoffTail}；不想动就 stay_silent。）`
+          : `（刚发过言，约 ${String(waitSec)} 秒内先安静会儿；不想动就 stay_silent。）`,
+      );
+    } else {
+      lines.push(
+        '（顺着眼下世界状态和自己的念头决定就好：用户指令优先 player > self；想行动就动手，想继续安安静静发呆就 stay_silent。）',
       );
     }
 
@@ -688,6 +746,7 @@ export class PlayAutonomyScheduler {
     const nowMs = this.#now();
     state.lastActivityMs = nowMs;
     state.calmStreak = 0;
+    state.calmBackoffSteps = 0;
     state.helpUnansweredCount = 0;
     state.helpBackoffUntilMs = null;
     state.lastAutonomousSpeechAtMs = null;
@@ -725,6 +784,7 @@ export class PlayAutonomyScheduler {
     };
     state.lastActivityMs = nowMs;
     state.calmStreak = 0;
+    state.calmBackoffSteps = 0;
     this.#invalidatePendingEventsForSession(entityId);
     if (this.#isEligible(entityId, state)) {
       this.#armTimer(entityId, state);
@@ -762,6 +822,7 @@ export class PlayAutonomyScheduler {
     if (info.isPlayerInteraction) {
       state.lastActivityMs = nowMs;
       state.calmStreak = 0;
+      state.calmBackoffSteps = 0;
       state.helpUnansweredCount = 0;
       state.helpBackoffUntilMs = null;
       state.lastAutonomousSpeechAtMs = null;
@@ -790,17 +851,25 @@ export class PlayAutonomyScheduler {
         state.lastAutonomousSpeechAtMs = nowMs;
         state.helpUnansweredCount += 1;
         state.calmStreak = 0;
+        state.calmBackoffSteps = 0;
         state.lastActivityMs = nowMs;
         if (state.helpUnansweredCount >= this.#config.helpMaxUnanswered) {
           state.helpBackoffUntilMs = nowMs + this.#config.helpBackoffMs;
         }
       } else if (record.outcome.status === 'silent' && !hadSignificantDelta) {
         state.calmStreak += 1;
+        if (
+          state.calmStreak >= this.#config.calmThresholdTicks &&
+          nowMs - state.lastActivityMs >= this.#config.activeRecentWindowMs
+        ) {
+          state.calmBackoffSteps += 1;
+        }
         if (state.calmStreak >= this.#config.calmThresholdTicks) {
           state.consecutiveGoalBridges = 0;
         }
       } else {
         state.calmStreak = 0;
+        state.calmBackoffSteps = 0;
         state.lastActivityMs = nowMs;
       }
     } else {
@@ -815,12 +884,17 @@ export class PlayAutonomyScheduler {
         return;
       }
       state.calmStreak = 0;
+      state.calmBackoffSteps = 0;
       state.lastActivityMs = nowMs;
       this.#invalidatePendingEventsForSession(entityId);
+      const isCompanionPublicChat =
+        record.trigger.sourceKind === 'external' &&
+        record.trigger.meta['isCompanion'] === true;
       if (
         state.session !== null &&
         record.trigger.sourceKind !== 'peer' &&
         record.trigger.sourceKind !== 'schedule' &&
+        !isCompanionPublicChat &&
         hasAutonomousGameSpeech(record)
       ) {
         if (state.helpBackoffUntilMs !== null && nowMs >= state.helpBackoffUntilMs) {
@@ -918,6 +992,7 @@ export class PlayAutonomyScheduler {
     if (entry.salience === 'high' || entry.salience === 'critical' || entry.kind === 'task') {
       state.lastActivityMs = nowMs;
       state.calmStreak = 0;
+      state.calmBackoffSteps = 0;
       if (state.quotaWaitUntilMs !== null && nowMs >= state.quotaWaitUntilMs) {
         state.quotaWaitUntilMs = null;
       }
@@ -1012,6 +1087,7 @@ export class PlayAutonomyScheduler {
       worldLabel: input.worldLabel,
     };
     state.calmStreak = 0;
+    state.calmBackoffSteps = 0;
     state.lastActivityMs = this.#now();
     state.lastReviewedActionSeq = this.#deps.latestActionSeq(input.entityId);
     state.lastAutonomousSpeechAtMs = null;

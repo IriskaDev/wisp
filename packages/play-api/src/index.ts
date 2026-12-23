@@ -193,10 +193,10 @@ export const PLAY_PLAYBOOK_MAX_GUARDRAILS = 8;
 export const PLAY_PLAYBOOK_MAX_TOPICS = 24;
 
 /** Maximum code points for the rendered always-on playbook index block. */
-export const PLAY_PLAYBOOK_INDEX_MAX_CHARS = 1200;
+export const PLAY_PLAYBOOK_INDEX_MAX_CHARS = 2400;
 
 /** Maximum code points for a single consulted playbook section body. */
-export const PLAY_PLAYBOOK_SECTION_MAX_CHARS = 4000;
+export const PLAY_PLAYBOOK_SECTION_MAX_CHARS = 8000;
 
 /** Maximum code points for a free-form game wiki search query. */
 export const PLAY_PLAYBOOK_QUERY_MAX_CHARS = 128;
@@ -388,6 +388,8 @@ export interface PlayService {
   registerGame(adapter: GameAdapter): () => void;
   isUserAccount(pluginId: string | null, speakerName: string | null): boolean;
   situationOf(entityId: string): Promise<PlaySituation>;
+  /** Synchronously check whether an entity currently has an active game session. */
+  isInPlaySession?(entityId: string): boolean;
   recordSighting(input: {
     readonly pluginId: string;
     readonly addressDigest: string;

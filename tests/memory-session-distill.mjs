@@ -141,7 +141,7 @@ const BASE_PERSONA = {
 
 console.log('=== C52 memory-session-distill ===');
 
-await test('1. parseDistillOutput 严格拒绝模型自填 importance/confidence/trustKind 与超限数组', async () => {
+await test('1. parseDistillOutput 严格拒绝自评分字段，同时对无害冗余/可归并类别/轻微超限与超长数组做容错兼容', async () => {
   const withImportance = parseDistillOutput(
     JSON.stringify({
       schemaVersion: DISTILL_SCHEMA_VERSION,
@@ -151,6 +151,16 @@ await test('1. parseDistillOutput 严格拒绝模型自填 importance/confidence
     }),
   );
   assert.equal(withImportance.ok, false, '应拒绝 episodes.importance');
+
+  const withSalience = parseDistillOutput(
+    JSON.stringify({
+      schemaVersion: DISTILL_SCHEMA_VERSION,
+      episodes: [{ summary: '一起通关', sourceEventIds: ['ev-1'], salienceCount: 3 }],
+      profileUpdates: [],
+      worldNotes: [],
+    }),
+  );
+  assert.equal(withSalience.ok, false, '应拒绝 episodes.salienceCount');
 
   const withConfidence = parseDistillOutput(
     JSON.stringify({
@@ -201,7 +211,48 @@ await test('1. parseDistillOutput 严格拒绝模型自填 importance/confidence
       worldNotes: [],
     }),
   );
-  assert.equal(tooManyEpisodes.ok, false, 'episodes 超过 3 条必须拒绝');
+  assert.equal(tooManyEpisodes.ok, true, 'episodes 超过 3 条应截断保留前 3 条');
+  assert.equal(tooManyEpisodes.output.episodes.length, 3);
+  assert.ok((tooManyEpisodes.warnings?.length ?? 0) > 0);
+
+  const extraFieldsAndAliases = parseDistillOutput(
+    JSON.stringify({
+      episodes: [
+        { id: 'ep-temp-1', summary: '字'.repeat(180), emotionTag: '喜悦'.repeat(20), sourceEventIds: ['E1'] },
+      ],
+      profileUpdates: [
+        { key: 'communication.tone', category: 'communication', value: '好'.repeat(220), sourceEventId: 'E1' },
+        { key: 'bad.cat', category: 'completely_unknown_cat', value: '应仅跳过本条', sourceEventId: 'E1' },
+      ],
+      worldNotes: [
+        {
+          key: 'bases/main_house',
+          action: 'upsert',
+          value: '屋'.repeat(260),
+          sourceEventId: 'E2',
+          valueNote: null,
+          category: 'base',
+        },
+        {
+          key: 'containers/chest_1',
+          action: 'upsert',
+          value: '放了铁锭',
+          sourceEventIds: ['E3'],
+          value_note: '',
+        },
+      ],
+    }),
+  );
+  assert.equal(extraFieldsAndAliases.ok, true, '无害冗余字段/缺省schemaVersion/可归并类别/轻微超限不应整批拒收');
+  assert.equal(extraFieldsAndAliases.output.schemaVersion, DISTILL_SCHEMA_VERSION);
+  assert.equal(extraFieldsAndAliases.output.episodes.length, 1);
+  assert.equal([...extraFieldsAndAliases.output.episodes[0].summary].length, 160);
+  assert.equal([...extraFieldsAndAliases.output.episodes[0].emotionTag].length, 32);
+  assert.equal(extraFieldsAndAliases.output.profileUpdates.length, 1, '未知 category 仅跳过该条，保留同批有效条目');
+  assert.equal(extraFieldsAndAliases.output.profileUpdates[0].category, 'preference');
+  assert.equal([...extraFieldsAndAliases.output.profileUpdates[0].value].length, 200);
+  assert.equal(extraFieldsAndAliases.output.worldNotes.length, 2);
+  assert.equal([...extraFieldsAndAliases.output.worldNotes[0].value].length, 240);
 });
 
 await test('2. SessionMemoryBuffer 上限 60 条按优先级保留高显著项，且支持 25 分钟 + 20 条长局分段检查点', async () => {
@@ -502,7 +553,7 @@ await test('3. 主动 performLeave / 被动断线触发提炼、客观 salienceC
   }
 });
 
-await test('4. 引用未发送的伪造 sourceEventId 一律整批拒收（零落库）', async () => {
+await test('4. 全部来源伪造拒收零落库；部分伪造或单条 episode-only 画像则仅过滤坏条目，保留有效记忆落库', async () => {
   const dir = await makeTempDir('wisp-mem-distill-forge-');
   const kernel = new Kernel({ dataDir: dir, stubMode: 'respond', testMode: true });
   try {
@@ -514,25 +565,28 @@ await test('4. 引用未发送的伪造 sourceEventId 一律整批拒收（零�
     const items = [
       { eventId: 'ev-real-1', sourceKind: 'external-player', sourceActorId: 'U', text: 'A', timestampMs: nowMs, salience: 'normal', isSpeech: true },
       { eventId: 'ev-real-2', sourceKind: 'observation', sourceActorId: null, text: 'B', timestampMs: nowMs + 1, salience: 'high' },
-      { eventId: 'ev-real-3', sourceKind: 'observation', sourceActorId: null, text: 'C', timestampMs: nowMs + 2, salience: 'normal' },
+      { eventId: 'ev-real-self', sourceKind: 'self', sourceActorId: null, text: 'C', timestampMs: nowMs + 2, salience: 'normal' },
     ];
     await seedPersistedEvents(rt.handle, items);
 
+    const worldNotes = new WorldNotesStore({ dataDir: dir });
     const distiller = new SessionDistiller({
       scheduler: kernel.scheduler,
       fence: kernel.fence(),
       gate: kernel.gate(),
+      worldNotes,
       getEntityRuntime: runtimeGetterOf(kernel),
     });
 
+    // (a) 全部来源伪造且无其它有效项 → rejected-provenance，零落库
     kernel.primaryStub.setScript([
       {
         schemaVersion: DISTILL_SCHEMA_VERSION,
         episodes: [
           {
-            summary: '捏造的高光事件',
+            summary: '完全捏造的高光事件',
             emotionTag: null,
-            sourceEventIds: ['ev-real-1', 'ev-forged-999'],
+            sourceEventIds: ['ev-forged-999'],
           },
         ],
         profileUpdates: [],
@@ -542,7 +596,7 @@ await test('4. 引用未发送的伪造 sourceEventId 一律整批拒收（零�
 
     const res = await distiller.distillBatch({
       entityId: ent.id,
-      sessionId: 'sess-forge',
+      sessionId: 'sess-forge-all',
       batchIndex: 0,
       pluginId: 'p-x',
       gameId: 'g-x',
@@ -557,9 +611,55 @@ await test('4. 引用未发送的伪造 sourceEventId 一律整批拒收（零�
     assert.equal(res.ok, false);
     assert.equal(res.status, 'rejected-provenance');
 
-    const insp = await rt.handle.inspect();
-    assert.equal(insp.counts.episodes, 0, '伪造来源必须零落库');
-    assert.equal(insp.counts.profile_kv, 0);
+    const insp0 = await rt.handle.inspect();
+    assert.equal(insp0.counts.episodes, 0, '全伪造来源必须零落库');
+    assert.equal(insp0.counts.profile_kv, 0);
+
+    // (b) 同一 episode 混入 1 个真来源 + 1 个伪造来源 → 过滤掉伪造来源并落库有效部分
+    kernel.primaryStub.setScript([
+      {
+        schemaVersion: DISTILL_SCHEMA_VERSION,
+        episodes: [
+          {
+            summary: '部分真来源的高光事件',
+            emotionTag: null,
+            sourceEventIds: ['ev-real-1', 'ev-forged-999'],
+          },
+        ],
+        profileUpdates: [
+          {
+            key: 'pref.self_only',
+            category: 'preference',
+            value: '不应落库',
+            sourceEventId: 'ev-real-self',
+          },
+        ],
+        worldNotes: [{ key: 'bases/main', action: 'upsert', value: '有效世界笔记不应陪葬' }],
+      },
+    ]);
+    const partialRes = await distiller.distillBatch({
+      entityId: ent.id,
+      sessionId: 'sess-forge-partial',
+      batchIndex: 0,
+      pluginId: 'p-x',
+      gameId: 'g-x',
+      saveKey: 'p-aaaaaaaaaaaaaaaa',
+      worldKey: 'w-1',
+      worldLabel: 'W1',
+      startedAtMs: nowMs,
+      endedAtMs: nowMs + 2000,
+      reason: 'leave',
+      items,
+    });
+    assert.equal(partialRes.ok, true);
+    assert.equal(partialRes.status, 'committed');
+    assert.equal(partialRes.episodesWritten, 1);
+    assert.equal(partialRes.profileUpdated, 0, 'episode-only 来源的 profileUpdate 应单条跳过');
+    assert.equal(partialRes.worldNotesUpdated, 1, '同批有效 worldNotes 不应被连坐丢弃');
+
+    const recalled = await rt.handle.recall({ query: '', maxFacts: 0 });
+    assert.equal(recalled.recentEpisodes.length, 1);
+    assert.deepEqual(recalled.recentEpisodes[0]?.sourceEventIds, ['ev-real-1'], '伪造 ID 必须被剔除，绝不入库');
 
     await kernel.stop();
   } finally {
@@ -1103,7 +1203,7 @@ await test('8. R2-F6 & R2-F7：信任度防提权（仅 ui-user 为 user_stateme
   assert.equal(multiSpeechItems[0]?.text, '我回复：第一句。\n第二句。');
 });
 
-await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventIds 落盘与伪造拒收 onLog', async () => {
+await test('9. 短编号 [E1..En] / ev: / [ev:...] / 唯一UUID前缀 溯源规范化、episode-only 标注、sentEventIds 落盘与拒收 onLog', async () => {
   const nowMs = Date.now();
   const idUuid = 'd4fd9b67-1111-2222-3333-444455556666';
   const idAutonomy = 'play-autonomy:9999aaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -1111,11 +1211,15 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
   const idSys = 'ev-sys-only';
   const idMixed = 'ev-mixed-id';
 
-  // (a) resolveSentEventSource 纯函数语义 + 安全边界
+  // (a) resolveSentEventSource 纯函数语义 + 短编号 + 唯一 UUID 前缀 + 安全边界
   const lookup = new Map([
     [idUuid, [{ eventId: idUuid, sourceKind: 'ui-user', sourceActorId: 'u1', text: 'u', timestampMs: nowMs, salience: 'normal' }]],
     [idAutonomy, [{ eventId: idAutonomy, sourceKind: 'observation', sourceActorId: null, text: 'a', timestampMs: nowMs + 1, salience: 'high' }]],
     ['ev:literal-prefixed', [{ eventId: 'ev:literal-prefixed', sourceKind: 'observation', sourceActorId: null, text: 'p', timestampMs: nowMs + 2, salience: 'normal' }]],
+  ]);
+  const shortMap = new Map([
+    ['E1', idUuid],
+    ['E2', idAutonomy],
   ]);
   assert.equal(resolveSentEventSource(idUuid, lookup)?.eventId, idUuid);
   assert.equal(resolveSentEventSource(`ev:${idUuid}`, lookup)?.eventId, idUuid);
@@ -1126,6 +1230,14 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
   assert.equal(resolveSentEventSource('ev:literal-prefixed', lookup)?.eventId, 'ev:literal-prefixed');
   assert.equal(resolveSentEventSource('[ev:literal-prefixed]', lookup)?.eventId, 'ev:literal-prefixed');
   assert.equal(resolveSentEventSource(`  ev:${idUuid}  `, lookup)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('E1', lookup, shortMap)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('e1', lookup, shortMap)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('[E1]', lookup, shortMap)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('ev:E2', lookup, shortMap)?.eventId, idAutonomy);
+  assert.equal(resolveSentEventSource('1', lookup, shortMap)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('d4fd9b67', lookup, shortMap)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('d4fd9b67...', lookup, shortMap)?.eventId, idUuid);
+  assert.equal(resolveSentEventSource('E99', lookup, shortMap), null);
   assert.equal(resolveSentEventSource('', lookup), null);
   assert.equal(resolveSentEventSource('ev:', lookup), null);
   assert.equal(resolveSentEventSource('[ev:]', lookup), null);
@@ -1135,7 +1247,7 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
   assert.equal(resolveSentEventSource('ev:forged-id', lookup), null);
   assert.equal(resolveSentEventSource('[ev:forged-id]', lookup), null);
 
-  // (b) buildDistillPrompt: episode-only 标签仅加在全部 items 均为不可推导 trustKind 的 eventId 上
+  // (b) buildDistillPrompt: 使用短编号 [E1]..[En] 并保持 episode-only 标注语义
   const promptBatch = {
     entityId: 'ent-prompt',
     sessionId: 'sess-prompt',
@@ -1163,18 +1275,21 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
   });
   const sysMsg = builtPrompt.assembly.messages[0].content;
   const userMsg = builtPrompt.assembly.messages[1].content;
-  assert.ok(sysMsg.includes('ev: 后的原始 <ID> 文本'), '协议应明确说明填写 ev: 后的原始 <ID>');
-  assert.ok(sysMsg.includes('episode-only'), 'profileUpdates 规范应明确禁止引用 episode-only 条目');
-  const eventLines = userMsg.split('\n').filter((l) => l.includes('[ev:'));
-  const selfLine = eventLines.find((l) => l.includes(`[ev:${idSelf}]`));
-  const sysLine = eventLines.find((l) => l.includes(`[ev:${idSys}]`));
-  const mixedLines = eventLines.filter((l) => l.includes(`[ev:${idMixed}]`));
+  assert.ok(sysMsg.includes('填 "E1"'), '协议应明确说明填写短编号 "E1"');
+  assert.ok(sysMsg.includes('episode-only'), 'profileUpdates 规范应明确不引用 episode-only 条目');
+  assert.equal(builtPrompt.shortIdToEventId.get('E1'), idSelf);
+  assert.equal(builtPrompt.shortIdToEventId.get('E2'), idSys);
+  assert.equal(builtPrompt.shortIdToEventId.get('E3'), idMixed);
+  const eventLines = userMsg.split('\n').filter((l) => /^\[E\d+\]/.test(l));
+  const selfLine = eventLines.find((l) => l.startsWith('[E1]'));
+  const sysLine = eventLines.find((l) => l.startsWith('[E2]'));
+  const mixedLines = eventLines.filter((l) => l.startsWith('[E3]'));
   assert.ok(selfLine?.includes('episode-only'), 'self 事件应标有 episode-only');
   assert.ok(sysLine?.includes('episode-only'), 'system 事件应标有 episode-only');
   assert.equal(mixedLines.length, 2);
   assert.equal(mixedLines.some((l) => l.includes('episode-only')), false, '同 eventId 下存在可推导条目时不得标 episode-only');
 
-  // (c) E2E：带 ev: / [ev:...] / play-autonomy: / 同义去重正常提交并落裸 ID，且写入 sentEventIds；伪造 ID 与不可推导 ID 拒收并写 onLog
+  // (c) E2E：同时支持短编号 E1/E2 与兼容旧格式 ev:/[ev:...]/play-autonomy: 并落裸 ID，且写入 sentEventIds
   const dir = await makeTempDir('wisp-mem-distill-ev-norm-');
   const kernel = new Kernel({ dataDir: dir, stubMode: 'respond', testMode: true });
   try {
@@ -1213,12 +1328,12 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
             {
               summary: '和老师一起拿下了北方据点',
               emotionTag: '雀跃',
-              sourceEventIds: [idUuid, `ev:${idUuid}`, idAutonomy, `[ev:${idAutonomy}]`],
+              sourceEventIds: [idUuid, `ev:${idUuid}`, 'E2', `[ev:${idAutonomy}]`],
             },
             {
               summary: '自己暗自记录下了这份开心',
               emotionTag: null,
-              sourceEventIds: [`ev:${idAutonomy}`, `EV:${idSelf}`],
+              sourceEventIds: [`ev:${idAutonomy}`, 'E3'],
             },
           ],
           profileUpdates: [
@@ -1226,7 +1341,7 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
               key: 'user.addressing',
               category: 'relationship',
               value: '喜欢被称呼为老师',
-              sourceEventId: `[ev:${idUuid}]`,
+              sourceEventId: 'E1',
             },
           ],
           worldNotes: [],
@@ -1260,9 +1375,9 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
     const ep1 = recalled.recentEpisodes.find((e) => e.summary === '自己暗自记录下了这份开心');
     assert.deepEqual(ep0?.sourceEventIds, [idUuid, idAutonomy], '应去重保序并落库为裸 eventId');
     assert.equal(ep0?.salienceCount, 1, '高显著条目同义去重后只计数一次');
-    assert.deepEqual(ep1?.sourceEventIds, [idAutonomy, idSelf], 'ev:play-autonomy:<uuid> 与 EV:<id> 应落库为裸 eventId');
+    assert.deepEqual(ep1?.sourceEventIds, [idAutonomy, idSelf], '短编号 E3 与 ev:play-autonomy:<uuid> 应落库为裸 eventId');
     assert.equal(recalled.profile.length, 1);
-    assert.equal(recalled.profile[0]?.sourceEventId, idUuid, 'profileUpdates.sourceEventId 应落库为裸 eventId');
+    assert.equal(recalled.profile[0]?.sourceEventId, idUuid, '短编号 E1 应落库为裸 eventId');
     assert.equal(recalled.profile[0]?.trustKind, 'user_statement');
 
     const tracePath = join(dir, 'entities', ent.id, 'transcripts', `${kernel.bootId}.jsonl`);
@@ -1418,10 +1533,11 @@ await test('9. ev: / [ev:...] 溯源规范化、episode-only 标注、sentEventI
       maxInputTokens: tightCap,
     });
     assert.deepEqual(tightBuilt.sentItems.map((it) => it.eventId), [idMixedTrunc, idSurviveObs, idSurviveExtra], '紧预算下应丢弃最旧两条 normal 条目');
+    assert.equal(tightBuilt.shortIdToEventId.get('E1'), idMixedTrunc);
     assert.ok(
       tightBuilt.assembly.messages[1].content
         .split('\n')
-        .find((l) => l.includes(`[ev:${idMixedTrunc}]`))
+        .find((l) => l.startsWith('[E1]'))
         ?.includes('episode-only'),
       'ui-user 被截断后剩余 self 同 ID 应动态标记为 episode-only',
     );

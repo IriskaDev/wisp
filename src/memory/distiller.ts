@@ -19,7 +19,7 @@ import { WispError, readInternalCapturedReasoning } from '../kernel/errors.js';
 import { APPROX_TOKEN_METER, estimateApproxTokens } from '../kernel/token-meter.js';
 import type { Gate, ResultCommitFence } from '../kernel/gate.js';
 import type { EntityConfig } from '../entity/schema.js';
-import { FALLBACK_CONTEXT_WINDOW_TOKENS } from '../entity/schema.js';
+import { FALLBACK_CONTEXT_WINDOW_TOKENS, resolveSceneReasoningEffort } from '../entity/schema.js';
 import type { ResolvedContextWindow } from '../provider-config/model-capabilities.js';
 import type { LoadedPersona } from '../persona/index.js';
 import type { EntityPolicy, GlobalScheduler, WorkStamp } from '../scheduler/index.js';
@@ -32,6 +32,7 @@ import {
   ASSISTANT_TEXT_TRACE_MAX_CHARS,
   type ExperimentRecorder,
 } from '../telemetry/index.js';
+import type { LiveTraceHub } from '../telemetry/live-trace.js';
 import {
   PROFILE_KEY_PATTERN,
   type MemoryHandle,
@@ -60,14 +61,14 @@ export const MAX_PROFILE_VALUE_CHARS = 200;
 const MAX_COMMITTED_TRACK = 1024;
 const MAX_IDENTITY_PROMPT_CHARS = 600;
 const MAX_QUEUED_PER_ENTITY = 8;
-const DEFAULT_ENQUEUE_MAX_YIELD_RETRIES = 7;
+const DEFAULT_ENQUEUE_MAX_YIELD_RETRIES = 20;
 const DEFAULT_ENQUEUE_BASE_RETRY_DELAY_MS = 500;
-const DEFAULT_ENQUEUE_MAX_RETRY_DELAY_MS = 5_000;
+const DEFAULT_ENQUEUE_MAX_RETRY_DELAY_MS = 10_000;
 
 export interface DistillOptions {
   /** 遇 priority-yield / concurrency 退让时的最大重试次数（默认 0，立即返回 scheduler-rejected）。 */
   readonly maxYieldRetries?: number;
-  /** 每次退让重试的固定退避毫秒数；省略时使用指数退避（500ms 起步、封顶 5000ms，总窗约 22.5s）。 */
+  /** 每次退让重试的固定退避毫秒数；省略时使用指数退避（500ms 起步、封顶 10000ms，总窗约 165s）。 */
   readonly retryDelayMs?: number;
 }
 
@@ -77,6 +78,75 @@ const VALID_PROFILE_CATEGORIES: ReadonlySet<string> = new Set<ProfileCategory>([
   'schedule',
   'taboo',
   'relationship',
+]);
+
+const PROFILE_CATEGORY_ALIASES: Readonly<Record<string, ProfileCategory>> = {
+  communication: 'preference',
+  chat: 'preference',
+  style: 'preference',
+  habit: 'preference',
+  habits: 'preference',
+  addressing: 'preference',
+  naming: 'preference',
+  tone: 'preference',
+  personality: 'preference',
+  interaction: 'preference',
+  preference_style: 'preference',
+  speech: 'preference',
+  language: 'preference',
+  playstyle: 'play_style',
+  gameplay: 'play_style',
+  combat: 'play_style',
+  coop: 'play_style',
+  collaboration: 'play_style',
+  strategy: 'play_style',
+  teamwork: 'play_style',
+  game_style: 'play_style',
+  gaming: 'play_style',
+  time: 'schedule',
+  routine: 'schedule',
+  sleep: 'schedule',
+  active_hours: 'schedule',
+  availability: 'schedule',
+  timezone: 'schedule',
+  boundary: 'taboo',
+  boundaries: 'taboo',
+  dislike: 'taboo',
+  dislikes: 'taboo',
+  avoid: 'taboo',
+  ban: 'taboo',
+  forbid: 'taboo',
+  forbidden: 'taboo',
+  rule: 'taboo',
+  restriction: 'taboo',
+  social: 'relationship',
+  bond: 'relationship',
+  trust: 'relationship',
+  nickname: 'relationship',
+  affection: 'relationship',
+  companionship: 'relationship',
+  dynamic: 'relationship',
+  intimacy: 'relationship',
+  role: 'relationship',
+};
+
+function normalizeProfileCategory(raw: unknown): ProfileCategory | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (normalized === '') return null;
+  if (VALID_PROFILE_CATEGORIES.has(normalized)) {
+    return normalized as ProfileCategory;
+  }
+  return PROFILE_CATEGORY_ALIASES[normalized] ?? null;
+}
+
+const FORBIDDEN_SELF_SCORE_KEYS: ReadonlySet<string> = new Set([
+  'importance',
+  'confidence',
+  'salienceCount',
+  'salience_count',
+  'trustKind',
+  'trust_kind',
 ]);
 
 const TOP_KEYS: ReadonlySet<string> = new Set([
@@ -90,6 +160,9 @@ const EPISODE_KEYS: ReadonlySet<string> = new Set([
   'summary',
   'emotionTag',
   'sourceEventIds',
+  'topic',
+  'title',
+  'tags',
 ]);
 
 const PROFILE_UPDATE_KEYS: ReadonlySet<string> = new Set([
@@ -105,6 +178,9 @@ export interface DistilledEpisode {
   readonly summary: string;
   readonly emotionTag: string | null;
   readonly sourceEventIds: readonly string[];
+  readonly topic?: string;
+  readonly title?: string;
+  readonly tags?: readonly string[];
 }
 
 export interface DistilledProfileUpdate {
@@ -128,7 +204,7 @@ export interface DistillOutput {
 }
 
 export type ParseDistillResult =
-  | { readonly ok: true; readonly output: DistillOutput }
+  | { readonly ok: true; readonly output: DistillOutput; readonly warnings?: readonly string[] }
   | { readonly ok: false; readonly reason: string; readonly diagnostics: readonly string[] };
 
 export interface DistillEntityRuntime {
@@ -174,6 +250,8 @@ export interface SessionDistillerDeps {
   readonly recorder?: ExperimentRecorder;
   /** 是否采集推理过程。**每次提炼调用时读一次**（热切换语义与主循环一致）。 */
   readonly shouldCaptureReasoning?: () => boolean;
+  /** 可选实时思绪流枢纽（将记忆提炼作为副脑活动推给桌面端思绪面板）。 */
+  readonly liveTrace?: LiveTraceHub;
   /** 转录所需的 bootId（缺省不写提炼转录）。 */
   readonly bootId?: string;
   readonly systemConstraintsVersion?: string;
@@ -226,13 +304,45 @@ function sanitizeEventIdForLog(rawEventId: string): string {
 
 function unwrapSingleJsonFence(rawText: string): string {
   const trimmed = rawText.trim();
-  const match = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
-  return match === null ? trimmed : match[1]!.trim();
+  const fullMatch = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n?```$/i.exec(trimmed);
+  if (fullMatch !== null) {
+    return fullMatch[1]!.trim();
+  }
+  if (!trimmed.startsWith('{')) {
+    const embeddedMatch = /```(?:json)?\s*\r?\n?([\s\S]*?)```/i.exec(trimmed);
+    if (embeddedMatch !== null) {
+      return embeddedMatch[1]!.trim();
+    }
+  }
+  return trimmed;
+}
+
+function normalizeSourceIdToken(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return String(raw);
+  return '';
+}
+
+function normalizeProfileKeyCandidate(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase().replace(/\s+/g, '_');
+}
+
+function normalizeWorldNoteKeyCandidate(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '');
 }
 
 /**
- * 严格解析 `wisp-memory-distill/1` 输出。
- * 拒绝任何未知字段（含模型自填 `importance` / `confidence` / `salienceCount` / `trustKind`）。
+ * 解析 `wisp-memory-distill/1` 输出：
+ *   - 严格拒绝非 JSON、非对象与禁止的自评字段（`importance` / `confidence` / `salienceCount` / `trustKind`）；
+ *   - 对无害冗余字段（如 `worldNotes.sourceEventId` / `valueNote`、`episodes.id`）、可归并类别、
+ *     轻微超长文本与超出上限数组做条目标级容错/裁剪，不因单条毛刺整批报废。
  */
 export function parseDistillOutput(rawText: string): ParseDistillResult {
   const cleaned = unwrapSingleJsonFence(rawText);
@@ -256,195 +366,316 @@ export function parseDistillOutput(rawText: string): ParseDistillResult {
   }
 
   const diagnostics: string[] = [];
+  const warnings: string[] = [];
+
   for (const key of Object.keys(raw)) {
-    if (!TOP_KEYS.has(key)) {
-      diagnostics.push(`/${key}: 不允许的顶层字段`);
+    if (FORBIDDEN_SELF_SCORE_KEYS.has(key)) {
+      diagnostics.push(`/${key}: 禁止模型自填评分或可信度字段`);
+    } else if (!TOP_KEYS.has(key)) {
+      warnings.push(`/${key}: 忽略未知顶层字段`);
     }
   }
-  if (raw['schemaVersion'] !== DISTILL_SCHEMA_VERSION) {
+
+  const rawVer = raw['schemaVersion'];
+  if (
+    rawVer !== DISTILL_SCHEMA_VERSION &&
+    rawVer !== undefined &&
+    rawVer !== null &&
+    rawVer !== '' &&
+    rawVer !== '1' &&
+    rawVer !== 1 &&
+    rawVer !== 'wisp-memory-distill/v1'
+  ) {
     diagnostics.push(`/schemaVersion: 必须为 ${DISTILL_SCHEMA_VERSION}`);
+  } else if (rawVer !== DISTILL_SCHEMA_VERSION) {
+    warnings.push(`/schemaVersion: 缺省或简写（${String(rawVer)}），已规范化为 ${DISTILL_SCHEMA_VERSION}`);
   }
 
-  const rawEpisodes = raw['episodes'];
-  const rawProfiles = raw['profileUpdates'];
-  const rawWorldNotes = raw['worldNotes'];
+  const rawEpisodesField = raw['episodes'];
+  const rawProfilesField = raw['profileUpdates'];
+  const rawWorldNotesField = raw['worldNotes'];
+
+  const rawEpisodes: unknown[] | null =
+    rawEpisodesField === undefined || rawEpisodesField === null
+      ? []
+      : Array.isArray(rawEpisodesField)
+        ? rawEpisodesField
+        : null;
+  if (rawEpisodesField === undefined || rawEpisodesField === null) {
+    warnings.push('/episodes: 缺省，按空数组处理');
+  } else if (rawEpisodes === null) {
+    diagnostics.push('/episodes: 必须是数组');
+  }
+
+  const rawProfiles: unknown[] | null =
+    rawProfilesField === undefined || rawProfilesField === null
+      ? []
+      : Array.isArray(rawProfilesField)
+        ? rawProfilesField
+        : null;
+  if (rawProfilesField === undefined || rawProfilesField === null) {
+    warnings.push('/profileUpdates: 缺省，按空数组处理');
+  } else if (rawProfiles === null) {
+    diagnostics.push('/profileUpdates: 必须是数组');
+  }
+
+  const rawWorldNotes: unknown[] | null =
+    rawWorldNotesField === undefined || rawWorldNotesField === null
+      ? []
+      : Array.isArray(rawWorldNotesField)
+        ? rawWorldNotesField
+        : null;
+  if (rawWorldNotesField === undefined || rawWorldNotesField === null) {
+    warnings.push('/worldNotes: 缺省，按空数组处理');
+  } else if (rawWorldNotes === null) {
+    diagnostics.push('/worldNotes: 必须是数组');
+  }
 
   const episodes: DistilledEpisode[] = [];
-  if (!Array.isArray(rawEpisodes)) {
-    diagnostics.push('/episodes: 必须是数组');
-  } else if (rawEpisodes.length > MAX_DISTILL_EPISODES) {
-    diagnostics.push(`/episodes: 最多 ${MAX_DISTILL_EPISODES} 条`);
-  } else {
-    for (let i = 0; i < rawEpisodes.length; i += 1) {
+  if (rawEpisodes !== null) {
+    if (rawEpisodes.length > MAX_DISTILL_EPISODES) {
+      warnings.push(`/episodes: 超过 ${MAX_DISTILL_EPISODES} 条，已截断`);
+    }
+    const epLimit = Math.min(rawEpisodes.length, MAX_DISTILL_EPISODES);
+    for (let i = 0; i < epLimit; i += 1) {
       const item = rawEpisodes[i];
       const base = `/episodes/${i}`;
       if (!isPlainObject(item)) {
-        diagnostics.push(`${base}: 必须是对象`);
+        warnings.push(`${base}: 非对象条目，已跳过`);
         continue;
       }
       for (const k of Object.keys(item)) {
-        if (!EPISODE_KEYS.has(k)) {
-          diagnostics.push(`${base}/${k}: 不允许的字段`);
+        if (FORBIDDEN_SELF_SCORE_KEYS.has(k)) {
+          diagnostics.push(`${base}/${k}: 禁止模型自填评分或可信度字段`);
+        } else if (!EPISODE_KEYS.has(k)) {
+          warnings.push(`${base}/${k}: 忽略冗余字段`);
         }
       }
-      const summary = typeof item['summary'] === 'string' ? item['summary'].replace(/\r?\n/g, ' ').trim() : '';
-      if (summary === '') {
-        diagnostics.push(`${base}/summary: 必须是非空字符串`);
-      } else if (codePointLen(summary) > MAX_EPISODE_SUMMARY_CHARS) {
-        diagnostics.push(`${base}/summary: 超过 ${MAX_EPISODE_SUMMARY_CHARS} 字`);
+
+      const rawSummary = typeof item['summary'] === 'string' ? item['summary'].replace(/\r?\n/g, ' ').trim() : '';
+      if (rawSummary === '') {
+        warnings.push(`${base}/summary: 为空，已跳过该条`);
+        continue;
+      }
+      let summary = rawSummary;
+      if (codePointLen(summary) > MAX_EPISODE_SUMMARY_CHARS) {
+        summary = clipCodePoints(summary, MAX_EPISODE_SUMMARY_CHARS);
+        warnings.push(`${base}/summary: 超过 ${MAX_EPISODE_SUMMARY_CHARS} 字，已截断`);
       }
 
       let emotionTag: string | null = null;
       const rawTag = item['emotionTag'];
       if (rawTag !== undefined && rawTag !== null) {
         if (typeof rawTag !== 'string') {
-          diagnostics.push(`${base}/emotionTag: 必须是字符串或 null`);
+          warnings.push(`${base}/emotionTag: 非字符串，已忽略`);
         } else {
-          const t = rawTag.replace(/\r?\n/g, ' ').trim();
+          let t = rawTag.replace(/\r?\n/g, ' ').trim();
           if (codePointLen(t) > MAX_EMOTION_TAG_CHARS) {
-            diagnostics.push(`${base}/emotionTag: 超过 ${MAX_EMOTION_TAG_CHARS} 字`);
-          } else {
-            emotionTag = t === '' ? null : t;
+            t = clipCodePoints(t, MAX_EMOTION_TAG_CHARS);
+            warnings.push(`${base}/emotionTag: 超过 ${MAX_EMOTION_TAG_CHARS} 字，已截断`);
           }
+          emotionTag = t === '' ? null : t;
         }
       }
 
-      const rawIds = item['sourceEventIds'];
+      let rawIds: unknown = item['sourceEventIds'];
+      if (rawIds === undefined && item['sourceEventId'] !== undefined) {
+        rawIds = [item['sourceEventId']];
+      } else if (typeof rawIds === 'string' || typeof rawIds === 'number') {
+        rawIds = [rawIds];
+      }
       const sourceEventIds: string[] = [];
       if (!Array.isArray(rawIds) || rawIds.length === 0) {
-        diagnostics.push(`${base}/sourceEventIds: 必须是非空字符串数组`);
-      } else {
-        const seen = new Set<string>();
-        for (let j = 0; j < rawIds.length; j += 1) {
-          const id = rawIds[j];
-          if (typeof id !== 'string' || id.trim() === '') {
-            diagnostics.push(`${base}/sourceEventIds/${j}: 必须是非空字符串`);
-            continue;
-          }
-          const trimmedId = id.trim();
-          if (!seen.has(trimmedId)) {
-            seen.add(trimmedId);
-            sourceEventIds.push(trimmedId);
+        warnings.push(`${base}/sourceEventIds: 缺失或为空，已跳过该条`);
+        continue;
+      }
+      const seen = new Set<string>();
+      for (let j = 0; j < rawIds.length; j += 1) {
+        const trimmedId = normalizeSourceIdToken(rawIds[j]);
+        if (trimmedId === '') {
+          warnings.push(`${base}/sourceEventIds/${j}: 非法来源 ID，已忽略`);
+          continue;
+        }
+        if (!seen.has(trimmedId)) {
+          seen.add(trimmedId);
+          sourceEventIds.push(trimmedId);
+        }
+      }
+      if (sourceEventIds.length === 0) {
+        warnings.push(`${base}/sourceEventIds: 无有效来源 ID，已跳过该条`);
+        continue;
+      }
+
+      let topic: string | undefined;
+      if (item['topic'] !== undefined && item['topic'] !== null) {
+        if (typeof item['topic'] !== 'string') {
+          warnings.push(`${base}/topic: 非字符串，已忽略`);
+        } else {
+          const cleanedTopic = item['topic'].replace(/\r?\n/g, ' ').trim();
+          if (cleanedTopic !== '' && codePointLen(cleanedTopic) <= 64) {
+            topic = cleanedTopic;
           }
         }
       }
 
-      if (summary !== '' && sourceEventIds.length > 0) {
-        episodes.push(
-          Object.freeze({
-            summary,
-            emotionTag,
-            sourceEventIds: Object.freeze(sourceEventIds),
-          }),
-        );
+      let title: string | undefined;
+      if (item['title'] !== undefined && item['title'] !== null) {
+        if (typeof item['title'] !== 'string') {
+          warnings.push(`${base}/title: 非字符串，已忽略`);
+        } else {
+          const cleanedTitle = item['title'].replace(/\r?\n/g, ' ').trim();
+          if (cleanedTitle !== '') {
+            title = clipCodePoints(cleanedTitle, 28);
+          }
+        }
       }
+
+      let tags: string[] | undefined;
+      if (item['tags'] !== undefined && item['tags'] !== null) {
+        if (!Array.isArray(item['tags'])) {
+          warnings.push(`${base}/tags: 非数组，已忽略`);
+        } else {
+          const cleanedTags: string[] = [];
+          for (const rawT of item['tags']) {
+            if (typeof rawT !== 'string') {
+              warnings.push(`${base}/tags: 含非字符串项，已忽略`);
+              continue;
+            }
+            const t = clipCodePoints(rawT.replace(/\r?\n/g, ' ').trim(), 24);
+            if (t !== '' && !cleanedTags.includes(t)) cleanedTags.push(t);
+            if (cleanedTags.length >= 8) break;
+          }
+          if (cleanedTags.length > 0) tags = cleanedTags;
+        }
+      }
+
+      episodes.push(
+        Object.freeze({
+          summary,
+          emotionTag,
+          sourceEventIds: Object.freeze(sourceEventIds),
+          ...(topic !== undefined ? { topic } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(tags !== undefined ? { tags: Object.freeze(tags) } : {}),
+        }),
+      );
     }
   }
 
   const profileUpdates: DistilledProfileUpdate[] = [];
-  if (!Array.isArray(rawProfiles)) {
-    diagnostics.push('/profileUpdates: 必须是数组');
-  } else if (rawProfiles.length > MAX_DISTILL_PROFILE_UPDATES) {
-    diagnostics.push(`/profileUpdates: 最多 ${MAX_DISTILL_PROFILE_UPDATES} 条`);
-  } else {
-    for (let i = 0; i < rawProfiles.length; i += 1) {
+  if (rawProfiles !== null) {
+    if (rawProfiles.length > MAX_DISTILL_PROFILE_UPDATES) {
+      warnings.push(`/profileUpdates: 超过 ${MAX_DISTILL_PROFILE_UPDATES} 条，已截断`);
+    }
+    const prLimit = Math.min(rawProfiles.length, MAX_DISTILL_PROFILE_UPDATES);
+    for (let i = 0; i < prLimit; i += 1) {
       const item = rawProfiles[i];
       const base = `/profileUpdates/${i}`;
       if (!isPlainObject(item)) {
-        diagnostics.push(`${base}: 必须是对象`);
+        warnings.push(`${base}: 非对象条目，已跳过`);
         continue;
       }
       for (const k of Object.keys(item)) {
-        if (!PROFILE_UPDATE_KEYS.has(k)) {
-          diagnostics.push(`${base}/${k}: 不允许的字段`);
+        if (FORBIDDEN_SELF_SCORE_KEYS.has(k)) {
+          diagnostics.push(`${base}/${k}: 禁止模型自填评分或可信度字段`);
+        } else if (!PROFILE_UPDATE_KEYS.has(k)) {
+          warnings.push(`${base}/${k}: 忽略冗余字段`);
         }
       }
-      const key = typeof item['key'] === 'string' ? item['key'] : '';
+      const key = normalizeProfileKeyCandidate(item['key']);
       if (!PROFILE_KEY_PATTERN.test(key)) {
-        diagnostics.push(`${base}/key: 格式非法（需匹配 ^[a-z0-9_.-]{2,48}$）`);
+        warnings.push(`${base}/key: 格式非法（${key}），已跳过该条`);
+        continue;
       }
-      const category = typeof item['category'] === 'string' ? item['category'] : '';
-      if (!VALID_PROFILE_CATEGORIES.has(category)) {
-        diagnostics.push(`${base}/category: 不在白名单枚举内`);
+      const category = normalizeProfileCategory(item['category']);
+      if (category === null) {
+        warnings.push(`${base}/category: 不在允许类别内（${String(item['category'])}），已跳过该条`);
+        continue;
       }
-      const value = typeof item['value'] === 'string' ? item['value'].replace(/\r?\n/g, ' ').trim() : '';
+      if (category !== item['category']) {
+        warnings.push(`${base}/category: 已将 "${String(item['category'])}" 归并为 "${category}"`);
+      }
+      let value = typeof item['value'] === 'string' ? item['value'].replace(/\r?\n/g, ' ').trim() : '';
       if (value === '') {
-        diagnostics.push(`${base}/value: 必须是非空字符串`);
-      } else if (codePointLen(value) > MAX_PROFILE_VALUE_CHARS) {
-        diagnostics.push(`${base}/value: 超过 ${MAX_PROFILE_VALUE_CHARS} 字`);
+        warnings.push(`${base}/value: 为空，已跳过该条`);
+        continue;
       }
-      const sourceEventId =
-        typeof item['sourceEventId'] === 'string' ? item['sourceEventId'].trim() : '';
+      if (codePointLen(value) > MAX_PROFILE_VALUE_CHARS) {
+        value = clipCodePoints(value, MAX_PROFILE_VALUE_CHARS);
+        warnings.push(`${base}/value: 超过 ${MAX_PROFILE_VALUE_CHARS} 字，已截断`);
+      }
+      const sourceEventId = normalizeSourceIdToken(item['sourceEventId']);
       if (sourceEventId === '') {
-        diagnostics.push(`${base}/sourceEventId: 必须是非空字符串`);
+        warnings.push(`${base}/sourceEventId: 缺失或为空，已跳过该条`);
+        continue;
       }
-      if (
-        PROFILE_KEY_PATTERN.test(key) &&
-        VALID_PROFILE_CATEGORIES.has(category) &&
-        value !== '' &&
-        sourceEventId !== ''
-      ) {
-        profileUpdates.push(
-          Object.freeze({
-            key,
-            category: category as ProfileCategory,
-            value,
-            sourceEventId,
-          }),
-        );
-      }
+      profileUpdates.push(
+        Object.freeze({
+          key,
+          category,
+          value,
+          sourceEventId,
+        }),
+      );
     }
   }
 
   const worldNotes: DistilledWorldNote[] = [];
-  if (!Array.isArray(rawWorldNotes)) {
-    diagnostics.push('/worldNotes: 必须是数组');
-  } else if (rawWorldNotes.length > MAX_DISTILL_WORLD_NOTES) {
-    diagnostics.push(`/worldNotes: 最多 ${MAX_DISTILL_WORLD_NOTES} 条`);
-  } else {
-    for (let i = 0; i < rawWorldNotes.length; i += 1) {
+  if (rawWorldNotes !== null) {
+    if (rawWorldNotes.length > MAX_DISTILL_WORLD_NOTES) {
+      warnings.push(`/worldNotes: 超过 ${MAX_DISTILL_WORLD_NOTES} 条，已截断`);
+    }
+    const wnLimit = Math.min(rawWorldNotes.length, MAX_DISTILL_WORLD_NOTES);
+    for (let i = 0; i < wnLimit; i += 1) {
       const item = rawWorldNotes[i];
       const base = `/worldNotes/${i}`;
       if (!isPlainObject(item)) {
-        diagnostics.push(`${base}: 必须是对象`);
+        warnings.push(`${base}: 非对象条目，已跳过`);
         continue;
       }
       for (const k of Object.keys(item)) {
-        if (!WORLD_NOTE_KEYS.has(k)) {
-          diagnostics.push(`${base}/${k}: 不允许的字段`);
+        if (FORBIDDEN_SELF_SCORE_KEYS.has(k)) {
+          diagnostics.push(`${base}/${k}: 禁止模型自填评分或可信度字段`);
+        } else if (!WORLD_NOTE_KEYS.has(k)) {
+          warnings.push(`${base}/${k}: 忽略冗余字段`);
         }
       }
-      const key = typeof item['key'] === 'string' ? item['key'] : '';
+      const key = normalizeWorldNoteKeyCandidate(item['key']);
       if (!WORLD_NOTE_KEY_RE.test(key)) {
-        diagnostics.push(`${base}/key: 格式非法（需为 2-64 字符的 [a-z0-9_.-] 分段，可用单 / 分层命名空间）`);
+        warnings.push(`${base}/key: 格式非法（${key}），已跳过该条`);
+        continue;
       }
-      const action = item['action'];
+      let action = item['action'];
+      if (action === undefined && typeof item['value'] === 'string' && item['value'].trim() !== '') {
+        action = 'upsert';
+        warnings.push(`${base}/action: 缺省，按 upsert 处理`);
+      }
       if (action !== 'upsert' && action !== 'remove') {
-        diagnostics.push(`${base}/action: 必须为 upsert 或 remove`);
+        warnings.push(`${base}/action: 必须为 upsert 或 remove，已跳过该条`);
         continue;
       }
       let value: string | null = null;
       if (action === 'upsert') {
-        const rawVal =
+        let rawVal =
           typeof item['value'] === 'string'
             ? item['value']
                 .replace(/[\r\n\u0085\u2028\u2029\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
                 .trim()
             : '';
         if (rawVal === '') {
-          diagnostics.push(`${base}/value: upsert 时必须是非空字符串`);
-        } else if (codePointLen(rawVal) > MAX_WORLD_NOTE_VALUE_CHARS) {
-          diagnostics.push(`${base}/value: 超过 ${MAX_WORLD_NOTE_VALUE_CHARS} 字`);
-        } else {
-          value = rawVal;
+          warnings.push(`${base}/value: upsert 时为空，已跳过该条`);
+          continue;
         }
+        if (codePointLen(rawVal) > MAX_WORLD_NOTE_VALUE_CHARS) {
+          rawVal = clipCodePoints(rawVal, MAX_WORLD_NOTE_VALUE_CHARS);
+          warnings.push(`${base}/value: 超过 ${MAX_WORLD_NOTE_VALUE_CHARS} 字，已截断`);
+        }
+        value = rawVal;
       } else if (item['value'] !== undefined && item['value'] !== null && typeof item['value'] !== 'string') {
-        diagnostics.push(`${base}/value: remove 时必须为字符串、null 或省略`);
+        warnings.push(`${base}/value: remove 时值类型异常，已忽略`);
       }
 
-      if (WORLD_NOTE_KEY_RE.test(key) && (action === 'remove' || value !== null)) {
-        worldNotes.push(Object.freeze({ key, action, value }));
-      }
+      worldNotes.push(Object.freeze({ key, action, value }));
     }
   }
 
@@ -456,6 +687,17 @@ export function parseDistillOutput(rawText: string): ParseDistillResult {
     };
   }
 
+  const rawItemCount =
+    (rawEpisodes?.length ?? 0) + (rawProfiles?.length ?? 0) + (rawWorldNotes?.length ?? 0);
+  const validItemCount = episodes.length + profileUpdates.length + worldNotes.length;
+  if (rawItemCount > 0 && validItemCount === 0) {
+    return {
+      ok: false,
+      reason: '提炼输出中所有条目均未通过校验',
+      diagnostics: warnings.length > 0 ? warnings : ['所有条目均无效'],
+    };
+  }
+
   return {
     ok: true,
     output: Object.freeze({
@@ -464,52 +706,105 @@ export function parseDistillOutput(rawText: string): ParseDistillResult {
       profileUpdates: Object.freeze(profileUpdates),
       worldNotes: Object.freeze(worldNotes),
     }),
+    ...(warnings.length > 0 ? { warnings: Object.freeze(warnings) } : {}),
   };
 }
 
 /**
- * 溯源 ID 规范化查找：优先按原文精确匹配已发送事件；未命中时剥离可选外层
- * 方括号 `[...]` 与单个前导 `ev:`（大小写不敏感），解析为规范裸 `item.eventId`。
+ * 溯源 ID 规范化查找：
+ *   1. 按原文精确匹配已发送事件；
+ *   2. 剥离可选外层方括号 `[...]` 与单个前导 `ev:`（大小写不敏感）后精确匹配；
+ *   3. 若传入 `shortIdToEventId`，支持批内短编号（`E1`、`e1`、`[E1]`、`ev:E1` 或纯正整数行号 `1`/`#1`）；
+ *   4. 若仍未命中且为 >=8 位十六进制 UUID 前缀（允许尾部 `...`/`-`），仅在唯一命中时解析为对应完整 eventId。
  */
 export function resolveSentEventSource(
   rawEventId: string,
   sentByEventId: ReadonlyMap<string, readonly SessionBufferItem[]>,
+  shortIdToEventId?: ReadonlyMap<string, string>,
 ): { readonly eventId: string; readonly items: readonly SessionBufferItem[] } | null {
-  const direct = sentByEventId.get(rawEventId);
-  if (direct !== undefined && direct.length > 0) {
-    return { eventId: rawEventId, items: direct };
-  }
+  const resolveDirect = (
+    id: string,
+  ): { readonly eventId: string; readonly items: readonly SessionBufferItem[] } | null => {
+    const items = sentByEventId.get(id);
+    return items !== undefined && items.length > 0 ? { eventId: id, items } : null;
+  };
+
+  const direct = resolveDirect(rawEventId);
+  if (direct !== null) return direct;
 
   let candidate = rawEventId.trim();
+  if (candidate !== '' && candidate !== rawEventId) {
+    const trimmedMatch = resolveDirect(candidate);
+    if (trimmedMatch !== null) return trimmedMatch;
+  }
+
   if (candidate.startsWith('[') && candidate.endsWith(']')) {
     candidate = candidate.slice(1, -1).trim();
     if (candidate !== '' && candidate !== rawEventId) {
-      const bracketMatched = sentByEventId.get(candidate);
-      if (bracketMatched !== undefined && bracketMatched.length > 0) {
-        return { eventId: candidate, items: bracketMatched };
-      }
+      const bracketMatched = resolveDirect(candidate);
+      if (bracketMatched !== null) return bracketMatched;
     }
   }
+
+  let hadEvPrefix = false;
   if (/^ev:/i.test(candidate)) {
+    hadEvPrefix = true;
     candidate = candidate.slice(3).trim();
   }
-  if (candidate === '' || candidate === rawEventId) {
+  if (candidate === '') {
     return null;
   }
 
-  const matched = sentByEventId.get(candidate);
-  if (matched === undefined || matched.length === 0) {
+  if (candidate !== rawEventId) {
+    const matched = resolveDirect(candidate);
+    if (matched !== null) return matched;
+  }
+
+  if (hadEvPrefix && /^ev:/i.test(candidate)) {
     return null;
   }
-  return { eventId: candidate, items: matched };
+
+  if (shortIdToEventId !== undefined) {
+    let realId = shortIdToEventId.get(candidate.toUpperCase());
+    if (realId === undefined) {
+      const lineMatch = /^#?([1-9]\d*)$/.exec(candidate);
+      if (lineMatch !== null) {
+        realId = shortIdToEventId.get(`E${lineMatch[1]!}`);
+      }
+    }
+    if (realId !== undefined) {
+      const shortMatched = resolveDirect(realId);
+      if (shortMatched !== null) return shortMatched;
+    }
+  }
+
+  const hexPrefix = candidate.replace(/(?:\.{2,}|-+)$/, '');
+  if (/^[0-9a-f]{8}[0-9a-f-]*$/i.test(hexPrefix)) {
+    const lowerPrefix = hexPrefix.toLowerCase();
+    let matchedKey: string | null = null;
+    for (const key of sentByEventId.keys()) {
+      if (key.toLowerCase().startsWith(lowerPrefix)) {
+        if (matchedKey !== null) {
+          return null;
+        }
+        matchedKey = key;
+      }
+    }
+    if (matchedKey !== null) {
+      return resolveDirect(matchedKey);
+    }
+  }
+
+  return null;
 }
 
 export interface BuildDistillPromptResult {
   readonly assembly: PromptAssembly;
   readonly sentItems: readonly SessionBufferItem[];
+  readonly shortIdToEventId: ReadonlyMap<string, string>;
 }
 
-/** 构造提炼 Prompt，并在超出预算时从最旧条目裁剪，精确返回实际送入模型的事件集合。 */
+/** 构造提炼 Prompt，并在超出预算时从最旧条目裁剪，精确返回实际送入模型的事件集合与短编号映射。 */
 export function buildDistillPrompt(input: {
   readonly identityText: string;
   readonly batch: DistillBatch;
@@ -524,9 +819,9 @@ export function buildDistillPrompt(input: {
       '[输出协议 — 必须严格输出单个 JSON 对象，不得包含额外说明]',
       '字段仅允许：schemaVersion、episodes、profileUpdates、worldNotes。',
       `1. schemaVersion 固定为 "${DISTILL_SCHEMA_VERSION}"。`,
-      '2. episodes（0..3 条）：只记录从你自己的视角看真正值得日后提起的高光/难忘共同经历与用户共同故事；平淡局返回 []。每条仅含 summary（≤160字）、emotionTag（可选简短情绪词或 null）、sourceEventIds（非空数组，填写下方列表 [ev:<ID>] 方括号内 ev: 后的原始 <ID> 文本即可，如 [ev:abc-123] 填 "abc-123"，兼容带 ev: 前缀写法但请勿附带方括号）。summary 与 emotionTag 应体现你在乎的细节与真实感受，使用自然回忆口吻，不要写成干巴巴的流水账或第三人称工单腔，也不要写入内部代码、工具名或错误码。严禁输出 importance / salienceCount / trustKind 等自评字段。',
-      '3. profileUpdates（0..4 条）：仅提炼你在意的用户称呼偏好、沟通习惯、相处关系与默契、作息、禁忌或长期游玩与协作偏好等新认知或覆盖更新。每条仅含 key（^[a-z0-9_.-]{2,48}$）、category（preference|play_style|schedule|taboo|relationship）、value（≤200字，用自然陈述，不写调试术语）、sourceEventId（填写下方列表 [ev:<ID>] 方括号内 ev: 后的原始 <ID> 文本；严禁引用标签含 episode-only 的条目作为 sourceEventId）。严禁输出 confidence / trustKind。',
-      '4. worldNotes（0..5 条）：仅限当前世界的纯功能性备忘（据点/进度/布局/线索等，与伙伴情感无关），每条仅含 key（2-64 字符小写字母/数字/_ . -，支持单 / 层次命名空间前缀，如 bases/...、containers/...、landmarks/...、social/...）、action（upsert|remove）、value（upsert 时≤240字）。value 必须使用自然的人类/玩家备忘口吻，严禁写入带下划线的内部行为/脚本名、工具名、模式名、英文错误码或工程排障笔记；只写自然可读的世界备忘，例如「东边山脚小屋放了工作台和备用箱」；不要把功能备忘写进 episodes 或 profileUpdates。',
+      '2. episodes（0..3 条）：只记录从你自己的视角看真正值得日后提起的高光/难忘共同经历与用户共同故事；平淡局返回 []。每条含 summary（≤160字）、emotionTag（可选简短情绪词或 null）、sourceEventIds（非空数组，填写下方列表中的短编号，如 [E1] 填 "E1"，也兼容原始事件 ID），并可选附带 topic（简短层级主题如 story/coop、story/build）、title（≤24字短标题）与 tags（1–4个关键词）便于多级检索。summary 与 emotionTag 应体现你在乎的细节与真实感受，使用自然回忆口吻，不要写成干巴巴的流水账或第三人称工单腔，也不要写入内部代码、工具名或错误码。严禁输出 importance / salienceCount / trustKind 等自评字段。',
+      '3. profileUpdates（0..4 条）：仅提炼你在意的用户称呼偏好、沟通习惯、相处关系与默契、作息、禁忌或长期游玩与协作偏好等新认知或覆盖更新。每条仅含 key（^[a-z0-9_.-]{2,48}$）、category（preference|play_style|schedule|taboo|relationship）、value（≤200字，用自然陈述，不写调试术语）、sourceEventId（填写下方列表中的短编号，如 "E1"；不要引用标有 episode-only 的条目）。严禁输出 confidence / trustKind。',
+      '4. worldNotes（0..5 条）：仅限当前世界的纯功能性备忘（据点/进度/布局/线索等，与伙伴情感无关），每条仅需 key（2-64 字符小写字母/数字/_ . -，支持单 / 层次命名空间前缀，如 bases/...、containers/...、landmarks/...、social/...）、action（upsert|remove）、value（upsert 时≤240字），不需要写 sourceEventId 等额外字段。value 必须使用自然的人类/玩家备忘口吻，严禁写入带下划线的内部行为/脚本名、工具名、模式名、英文错误码或工程排障笔记；只写自然可读的世界备忘，例如「东边山脚小屋放了工作台和备用箱」；不要把功能备忘写进 episodes 或 profileUpdates。',
       '[提炼护栏 — 严禁固化瞬时能力限制与消极等待规矩]',
       '- 严禁将任何临时性接口/工具/交互范围受限导致的单次操作失败（如“某功能暂不可用”“当前超出作用范围”），以及消极停滞或等指令变通规矩（如“遇缺口原地等待”“无指令不主动推进”）写入持久 `profileUpdates`（`profile_kv`）、`episodes` 或 `worldNotes`。',
       '- 严格区分「跨会话长期稳定偏好」与「一次性汇合/赶路/临时禁止动作指令」：严禁把玩家在特定瞬间说的“快过来”“先别动”“先别造某某”等无语境临时约束提炼为永久无适用前提的 `profileUpdates` 条目；仅当玩家跨场景明确表达长期偏好、相处约定或固定禁忌时才可写入 `profileUpdates`。',
@@ -553,9 +848,24 @@ export function buildDistillPrompt(input: {
           ...input.existingProfile.map((p) => `- ${p.profileKey} (${p.category}): ${p.valueText}`),
         ].join('\n');
 
+  const buildShortIdMaps = (items: readonly SessionBufferItem[]) => {
+    const eventIdToShortId = new Map<string, string>();
+    const shortIdToEventId = new Map<string, string>();
+    let seq = 0;
+    for (const it of items) {
+      if (!eventIdToShortId.has(it.eventId)) {
+        seq += 1;
+        const shortId = `E${seq}`;
+        eventIdToShortId.set(it.eventId, shortId);
+        shortIdToEventId.set(shortId, it.eventId);
+      }
+    }
+    return { eventIdToShortId, shortIdToEventId };
+  };
+
   const renderItem = (
     item: SessionBufferItem,
-    idx: number,
+    shortId: string,
     episodeOnlyEventIds: ReadonlySet<string>,
   ): string => {
     const tags: string[] = [item.sourceKind, item.salience];
@@ -563,7 +873,7 @@ export function buildDistillPrompt(input: {
     if (item.isNote) tags.push('note');
     if (item.memoryHint && item.memoryHint !== 'none') tags.push(item.memoryHint);
     if (episodeOnlyEventIds.has(item.eventId)) tags.push('episode-only');
-    return `${idx + 1}. [ev:${item.eventId}] (${tags.join('/')}) ${item.text}`;
+    return `[${shortId}] (${tags.join('/')}) ${item.text}`;
   };
 
   // 从完整条目开始，若超预算则优先舍弃最早的低优先级条目
@@ -581,9 +891,13 @@ export function buildDistillPrompt(input: {
         episodeOnlyEventIds.add(it.eventId);
       }
     }
+    const { eventIdToShortId } = buildShortIdMaps(items);
     const parts = [metaHeader];
     if (profileLines !== '') parts.push(profileLines);
-    parts.push('[本批次事件列表]', ...items.map((it, idx) => renderItem(it, idx, episodeOnlyEventIds)));
+    parts.push(
+      '[本批次事件列表]',
+      ...items.map((it) => renderItem(it, eventIdToShortId.get(it.eventId)!, episodeOnlyEventIds)),
+    );
     return parts.join('\n\n');
   };
 
@@ -619,6 +933,7 @@ export function buildDistillPrompt(input: {
     });
   }
 
+  const { shortIdToEventId } = buildShortIdMaps(selected);
   const messages = [
     { role: 'system' as const, content: systemText },
     { role: 'user' as const, content: userText },
@@ -646,7 +961,7 @@ export function buildDistillPrompt(input: {
     maxInputTokens: input.maxInputTokens,
   };
 
-  return { assembly, sentItems: Object.freeze(selected) };
+  return { assembly, sentItems: Object.freeze(selected), shortIdToEventId };
 }
 
 export class SessionDistiller {
@@ -928,6 +1243,62 @@ export class SessionDistiller {
     batchKey: string,
     options: DistillOptions,
   ): Promise<DistillOutcome> {
+    const liveTrace = this.#deps.liveTrace;
+    const nowFn = this.#deps.now ?? (() => Date.now());
+    const distillTurnId = `distill:${batch.sessionId}:${String(batch.batchIndex)}`;
+    const traceState = { started: false };
+    try {
+      const outcome = await this.#executeBatchSerializedInner(
+        batch,
+        batchKey,
+        options,
+        distillTurnId,
+        traceState,
+      );
+      if (liveTrace !== undefined && traceState.started) {
+        const finalStatus =
+          outcome.status === 'committed'
+            ? 'completed'
+            : outcome.status === 'cancelled' ||
+                outcome.status === 'dropped-stale' ||
+                outcome.status === 'dropped-inactive'
+              ? 'aborted'
+              : 'failed';
+        const finalText =
+          outcome.status === 'committed'
+            ? `提炼完成：新增 ${String(outcome.episodesWritten)} 条经历、更新 ${String(outcome.profileUpdated)} 项画像、${String(outcome.worldNotesUpdated)} 条笔记`
+            : null;
+        liveTrace.endTurn({
+          entityId: batch.entityId,
+          turnId: distillTurnId,
+          status: finalStatus,
+          finishedAtMs: nowFn(),
+          finalText,
+          errorMessage: outcome.ok ? null : (outcome.reason ?? outcome.status),
+        });
+      }
+      return outcome;
+    } catch (err: unknown) {
+      if (liveTrace !== undefined && traceState.started) {
+        liveTrace.endTurn({
+          entityId: batch.entityId,
+          turnId: distillTurnId,
+          status: 'failed',
+          finishedAtMs: nowFn(),
+          errorMessage: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
+    }
+  }
+
+  async #executeBatchSerializedInner(
+    batch: DistillBatch,
+    batchKey: string,
+    options: DistillOptions,
+    distillTurnId: string,
+    traceState: { started: boolean },
+  ): Promise<DistillOutcome> {
     if (this.#cancelled) {
       return {
         ok: false,
@@ -1002,6 +1373,7 @@ export class SessionDistiller {
       options.retryDelayMs === undefined ? null : Math.max(10, options.retryDelayMs);
     const params = initialRuntime.config.model.params;
     let sentItems: readonly SessionBufferItem[] = [];
+    let shortIdToEventId: ReadonlyMap<string, string> = new Map();
     let rawText: string | null = null;
     /** 提炼调用的推理片段（开关关闭时恒为 null，不参与任何后续判断）。 */
     let distillReasoning: string | null = null;
@@ -1031,6 +1403,7 @@ export class SessionDistiller {
 
     for (let attempt = 0; ; attempt += 1) {
       sentItems = [];
+      shortIdToEventId = new Map();
       rawText = null;
       distillReasoning = null;
       distillRequestId = null;
@@ -1069,8 +1442,40 @@ export class SessionDistiller {
           ? Math.min(entityWindowTokens, policyCap)
           : entityWindowTokens;
 
+      const liveTrace = this.#deps.liveTrace;
+      const nowFn = this.#deps.now ?? (() => Date.now());
+      const effectiveReasoningEffort = resolveSceneReasoningEffort(params, 'distill');
       let untrack: (() => void) | null = null;
       try {
+        if (liveTrace !== undefined && !traceState.started) {
+          const triggerLabel =
+            batch.worldLabel && batch.worldLabel.trim() !== ''
+              ? `提炼「${batch.worldLabel.trim()}」会话（${String(batch.items.length)} 条）`
+              : `提炼会话记录（${String(batch.items.length)} 条）`;
+          liveTrace.startTurn({
+            turnId: distillTurnId,
+            entityId: batch.entityId,
+            loopId: distillTurnId,
+            loopKind: 'memory-distill',
+            displayName: '记忆提炼',
+            sourceKind: 'memory-distill',
+            triggerSummary: triggerLabel,
+            modelId: initialRuntime.config.model.modelId,
+            startedAtMs: nowFn(),
+          });
+          liveTrace.startStep({
+            entityId: batch.entityId,
+            turnId: distillTurnId,
+            stepIndex: 0,
+            phase: 'distill',
+            modelId: initialRuntime.config.model.modelId,
+            reasoningEffort: effectiveReasoningEffort,
+            startedAtMs: nowFn(),
+          });
+          traceState.started = true;
+        } else if (liveTrace !== undefined && traceState.started) {
+          liveTrace.resetStep(batch.entityId, distillTurnId, 0);
+        }
         const submitted = this.#deps.scheduler.submit({
           entityId: batch.entityId,
           taskType: 'memory-distill',
@@ -1082,7 +1487,21 @@ export class SessionDistiller {
           contextWindowTokens: entityWindowTokens,
           maxInputTokens: effectiveMaxInputTokens,
           maxOutputTokens: params.maxOutputTokens,
+          ...(effectiveReasoningEffort !== null ? { reasoningEffort: effectiveReasoningEffort } : {}),
           timeoutMs: params.timeoutMs,
+          ...(liveTrace !== undefined
+            ? {
+                onDelta: (delta) => {
+                  if (delta.kind === 'reset') {
+                    liveTrace.resetStep(batch.entityId, distillTurnId, 0);
+                  } else if (delta.kind === 'reasoning') {
+                    liveTrace.pushDelta(batch.entityId, distillTurnId, 0, 'reasoning', delta.text);
+                  } else if (delta.kind === 'text') {
+                    liveTrace.pushDelta(batch.entityId, distillTurnId, 0, 'text', delta.text);
+                  }
+                },
+              }
+            : {}),
           assemble: async () => {
             let existingProfile: readonly MemoryProfileItem[] = [];
             try {
@@ -1104,6 +1523,7 @@ export class SessionDistiller {
               maxInputTokens: effectiveMaxInputTokens,
             });
             sentItems = built.sentItems;
+            shortIdToEventId = built.shortIdToEventId;
             return built.assembly;
           },
           validateStamp: () => {
@@ -1124,6 +1544,17 @@ export class SessionDistiller {
           typeof settled.reasoning === 'string' && settled.reasoning !== ''
             ? settled.reasoning
             : null;
+        if (liveTrace !== undefined && traceState.started) {
+          liveTrace.endStep({
+            entityId: batch.entityId,
+            turnId: distillTurnId,
+            stepIndex: 0,
+            status: 'completed',
+            finishedAtMs: nowFn(),
+            reasoning: distillReasoning,
+            text: rawText,
+          });
+        }
         break;
       } catch (err: unknown) {
         const liveCheck = isLivenessCurrent();
@@ -1244,7 +1675,13 @@ export class SessionDistiller {
       };
     }
 
-    // 强溯源校验 + 客观 salience_count / trust_kind 计算（全批次原子校验，任一条伪造即整批拒收）
+    if (parsed.warnings !== undefined && parsed.warnings.length > 0) {
+      this.#deps.onLog?.(
+        `[distiller] ${batch.entityId} 解析兼容告警（${parsed.warnings.length} 项）：${parsed.warnings.slice(0, 4).join('；')}`,
+      );
+    }
+
+    // 条目级强溯源校验 + 客观 salience_count / trust_kind 计算（坏条目降级过滤，不再一票整批作废）
     const sentByEventId = new Map<string, SessionBufferItem[]>();
     for (const item of sentItems) {
       const list = sentByEventId.get(item.eventId);
@@ -1252,6 +1689,7 @@ export class SessionDistiller {
       else list.push(item);
     }
 
+    const provenanceRejectedReasons: string[] = [];
     const verifiedEpisodes: Array<{
       readonly episode: DistilledEpisode;
       readonly salienceCount: number;
@@ -1261,19 +1699,12 @@ export class SessionDistiller {
       const seenNormalized = new Set<string>();
       let salienceCount = 0;
       for (const rawEvId of ep.sourceEventIds) {
-        const resolved = resolveSentEventSource(rawEvId, sentByEventId);
+        const resolved = resolveSentEventSource(rawEvId, sentByEventId, shortIdToEventId);
         if (resolved === null) {
           const reason = `episode 引用了未发送的事件来源：${sanitizeEventIdForLog(rawEvId)}`;
-          this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源校验拒收：${reason}`);
-          await writeReasoningTrace('rejected-provenance');
-          return {
-            ok: false,
-            status: 'rejected-provenance',
-            episodesWritten: 0,
-            profileUpdated: 0,
-            worldNotesUpdated: 0,
-            reason,
-          };
+          provenanceRejectedReasons.push(reason);
+          this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源告警（忽略无效来源）：${reason}`);
+          continue;
         }
         if (!seenNormalized.has(resolved.eventId)) {
           seenNormalized.add(resolved.eventId);
@@ -1281,13 +1712,15 @@ export class SessionDistiller {
           if (resolved.items.some(isHighSalienceItem)) salienceCount += 1;
         }
       }
-      verifiedEpisodes.push({
-        episode: Object.freeze({
-          ...ep,
-          sourceEventIds: Object.freeze(normalizedIds),
-        }),
-        salienceCount,
-      });
+      if (normalizedIds.length > 0) {
+        verifiedEpisodes.push({
+          episode: Object.freeze({
+            ...ep,
+            sourceEventIds: Object.freeze(normalizedIds),
+          }),
+          salienceCount,
+        });
+      }
     }
 
     const verifiedProfiles: Array<{
@@ -1295,19 +1728,12 @@ export class SessionDistiller {
       readonly trustKind: 'user_statement' | 'self_observation' | 'peer_statement';
     }> = [];
     for (const p of parsed.output.profileUpdates) {
-      const resolved = resolveSentEventSource(p.sourceEventId, sentByEventId);
+      const resolved = resolveSentEventSource(p.sourceEventId, sentByEventId, shortIdToEventId);
       if (resolved === null) {
         const reason = `profileUpdate 引用了未发送的事件来源：${sanitizeEventIdForLog(p.sourceEventId)}`;
-        this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源校验拒收：${reason}`);
-        await writeReasoningTrace('rejected-provenance');
-        return {
-          ok: false,
-          status: 'rejected-provenance',
-          episodesWritten: 0,
-          profileUpdated: 0,
-          worldNotesUpdated: 0,
-          reason,
-        };
+        provenanceRejectedReasons.push(reason);
+        this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源告警（跳过该条画像）：${reason}`);
+        continue;
       }
       let trustKind: 'user_statement' | 'self_observation' | 'peer_statement' | null = null;
       for (const it of resolved.items) {
@@ -1319,16 +1745,9 @@ export class SessionDistiller {
       }
       if (trustKind === null) {
         const reason = `profileUpdate 引用的事件来源不可作为画像依据：${sanitizeEventIdForLog(p.sourceEventId)}`;
-        this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源校验拒收：${reason}`);
-        await writeReasoningTrace('rejected-provenance');
-        return {
-          ok: false,
-          status: 'rejected-provenance',
-          episodesWritten: 0,
-          profileUpdated: 0,
-          worldNotesUpdated: 0,
-          reason,
-        };
+        provenanceRejectedReasons.push(reason);
+        this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源告警（跳过该条画像）：${reason}`);
+        continue;
       }
       verifiedProfiles.push({
         patch: Object.freeze({
@@ -1337,6 +1756,25 @@ export class SessionDistiller {
         }),
         trustKind,
       });
+    }
+
+    if (
+      provenanceRejectedReasons.length > 0 &&
+      verifiedEpisodes.length === 0 &&
+      verifiedProfiles.length === 0 &&
+      parsed.output.worldNotes.length === 0
+    ) {
+      const reason = provenanceRejectedReasons[0]!;
+      this.#deps.onLog?.(`[distiller] ${batch.entityId} 溯源校验拒收：${reason}`);
+      await writeReasoningTrace('rejected-provenance');
+      return {
+        ok: false,
+        status: 'rejected-provenance',
+        episodesWritten: 0,
+        profileUpdated: 0,
+        worldNotesUpdated: 0,
+        reason,
+      };
     }
 
     // ---- 提交临界区：过 ResultCommitFence 与最新存活检查 ----
@@ -1395,6 +1833,9 @@ export class SessionDistiller {
             salienceCount,
             emotionTag: episode.emotionTag,
             createdAtMs: baseNow + i,
+            ...(episode.topic !== undefined ? { topic: episode.topic } : {}),
+            ...(episode.title !== undefined ? { title: episode.title } : {}),
+            ...(episode.tags !== undefined ? { tags: episode.tags } : {}),
           });
           episodesWritten += 1;
         }

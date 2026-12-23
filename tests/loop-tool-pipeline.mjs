@@ -89,14 +89,14 @@ function makeMockScope(entityCtx, entityId, loopHandles = new Map()) {
     persona: {
       files: {
         'IDENTITY.md': '',
-        'CONDUCT.md': '',
+        'SAFETY.md': '',
         'SPEECH_STYLE.md': '',
         'RELATIONSHIPS.md': '',
       },
       fingerprint: 'fp-1',
       bytes: {
         'IDENTITY.md': 0,
-        'CONDUCT.md': 0,
+        'SAFETY.md': 0,
         'SPEECH_STYLE.md': 0,
         'RELATIONSHIPS.md': 0,
       },

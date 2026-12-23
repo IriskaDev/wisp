@@ -802,7 +802,7 @@ try {
     void loadPersona;
     const minProtected = estimateProtectedPersonaTokens({
       'IDENTITY.md': 'A\n',
-      'CONDUCT.md': 'B\n',
+      'SAFETY.md': 'B\n',
       'SPEECH_STYLE.md': '你要看哪份文件呢？\n',
       'RELATIONSHIPS.md': '',
     });

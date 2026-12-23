@@ -119,7 +119,7 @@ await test('1. 原始 v1 老库（无 turn_kind/game_id）原地事务迁移至 
     const handle = await provisioner.openHandle(ownerId);
     const inspection = await handle.inspect();
 
-    assert.equal(inspection.userVersion, 4, '迁移后 user_version 应为 4');
+    assert.equal(inspection.userVersion, 5, '迁移后 user_version 应为 5');
     assert.equal(inspection.ownerInDb, ownerId);
     assert.equal(inspection.counts.events, 1);
     assert.equal(inspection.counts.turns, 1);
@@ -162,7 +162,7 @@ await test('2. A1 阶段 v1 库（已含 turns.turn_kind）幂等升级至 v2 �
     const provisioner = new MemoryProvisioner(store, dir);
     const handle = await provisioner.openHandle(ownerId);
     const inspection = await handle.inspect();
-    assert.equal(inspection.userVersion, 4);
+    assert.equal(inspection.userVersion, 5);
 
     const chatTurns = await handle.readRecent(10, { kinds: ['chat'] });
     const bodyTurns = await handle.readRecent(10, { kinds: ['body_event'] });
@@ -179,15 +179,15 @@ await test('2. A1 阶段 v1 库（已含 turns.turn_kind）幂等升级至 v2 �
   }
 });
 
-await test('3. user_version > 4 与非空 user_version = 0 严格 fail-closed 拒载', async () => {
-  const dir = await makeTempDir('wisp-mem-v4-failclosed-');
+await test('3. user_version > 5 与非空 user_version = 0 严格 fail-closed 拒载', async () => {
+  const dir = await makeTempDir('wisp-mem-v5-failclosed-');
   const store = new MemoryStore();
   try {
     const ownerFuture = randomUUID();
     const dbFuture = MemoryProvisioner.ownerDbPath(dir, ownerFuture);
     await mkdir(join(dir, 'entities', ownerFuture), { recursive: true });
     const d1 = new DatabaseSync(dbFuture);
-    d1.exec('CREATE TABLE dummy (id INTEGER); PRAGMA user_version = 5;');
+    d1.exec('CREATE TABLE dummy (id INTEGER); PRAGMA user_version = 6;');
     d1.close();
 
     const ownerZero = randomUUID();
@@ -203,7 +203,7 @@ await test('3. user_version > 4 与非空 user_version = 0 严格 fail-closed �
     await assert.rejects(
       () => provisioner.openHandle(ownerFuture),
       (err) => err?.code === 'DB_SCHEMA_UNSUPPORTED',
-      'user_version=5 必须抛 DB_SCHEMA_UNSUPPORTED',
+      'user_version=6 必须抛 DB_SCHEMA_UNSUPPORTED',
     );
 
     await assert.rejects(
@@ -355,7 +355,7 @@ await test('5. 无 FTS5 降级路径（WISP_MEMORY_DISABLE_FTS5=1）：仍可正
     const handle = await provisioner.openHandle(ownerId);
 
     const insp = await handle.inspect();
-    assert.equal(insp.userVersion, 4);
+    assert.equal(insp.userVersion, 5);
     assert.equal(insp.fts5Enabled, false);
 
     await handle.append({
@@ -438,7 +438,7 @@ await test('6. v2 老库事务迁移至 v3 并支持 reflection 表与 insight F
     const provisioner = new MemoryProvisioner(store, dir);
     let handle = await provisioner.openHandle(ownerId);
     const insp1 = await handle.inspect();
-    assert.equal(insp1.userVersion, 4, 'v2 库应升级为 user_version=4');
+    assert.equal(insp1.userVersion, 5, 'v2 库应升级为 user_version=5');
     assert.equal(insp1.counts.facts, 1, 'v2 原有 facts 保留');
 
     await handle.upsertReflectionExperiment({
@@ -548,7 +548,7 @@ await test('8. v3 库原地迁移 v4 回填 reflection_experiment_refs，且 FIF
     const prov = new MemoryProvisioner(store, dir);
     const handle = await prov.openHandle(ownerId);
     const insp = await handle.inspect();
-    assert.equal(insp.userVersion, 4);
+    assert.equal(insp.userVersion, 5);
     assert.equal(insp.counts.reflection_trials, 1);
     assert.equal(insp.counts.reflection_experiment_refs, 1);
 

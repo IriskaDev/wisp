@@ -63,6 +63,15 @@ import {
   isActivePlayerGoal,
   type PlayGoalStore,
 } from '../../play/goal-store.js';
+import {
+  WORLD_BOARD_MILESTONE_MAX_CHARS,
+  WORLD_BOARD_NOTE_MAX_CHARS,
+  WORLD_BOARD_TITLE_MAX_CHARS,
+  type WorldBoardItem,
+  type WorldBoardItemKind,
+  type WorldBoardItemSource,
+  type WorldBoardStore,
+} from '../../play/world-board.js';
 import { WorldNotesError, type WorldNotesStore } from '../../play/world-notes.js';
 import type { GameAdapterRegistry } from './adapter-registry.js';
 import {
@@ -84,6 +93,7 @@ export const PLAY_WORLD_NOTES_QUERY_TOOL = 'play_world_notes_query';
 export const PLAY_WORLD_NOTES_GET_TOOL = 'play_world_notes_get';
 export const PLAY_WORLD_NOTES_UPSERT_TOOL = 'play_world_notes_upsert';
 export const PLAY_WORLD_NOTES_DELETE_TOOL = 'play_world_notes_delete';
+export const PLAY_WORLD_BOARD_TOOL = 'play_world_board';
 
 export interface PlayJoinWorldArgs {
   readonly offerId: string;
@@ -122,17 +132,16 @@ const PLAY_JOIN_WORLD_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 1,
       maxLength: 64,
-      description: '要加入的目标世界候选标识（来自游玩情境中的 offerId）。',
+      description: '候选世界标识（来自游玩情境 offerId）。',
     },
     replaceCurrent: {
       type: 'boolean',
-      description: '若当前已在其它世界，是否先离开当前世界再加入目标世界（默认 false）。',
+      description: '已在其它世界时是否先离开再加入（默认 false）。',
     },
     username: {
       type: 'string',
       maxLength: 128,
-      description:
-        '可选：首次加入仅需用户名的游戏时，为自己起的游戏内角色名（须符合游玩情境中的命名规则）。日常重连请省略本参数（勿传空字符串），仅在未取名或用户明确要求改名时传入（改名后需在非在场状态重新加入，游戏中可视作新角色）。',
+      description: '首次加入需用户名的游戏时传；重连省略。',
     },
   },
   required: ['offerId'],
@@ -145,7 +154,7 @@ const PLAY_LEAVE_WORLD_PARAMETERS: JsonSchema = {
     reason: {
       type: 'string',
       maxLength: 256,
-      description: '离开当前世界的简短原因（可选）。',
+      description: '离场简短原因（可选）。',
     },
   },
   additionalProperties: false,
@@ -317,11 +326,57 @@ export type PlayUpdateGoalResult =
       readonly currentGoal?: PlayGoalState | null;
     };
 
+export interface PlayWorldBoardArgs {
+  readonly op:
+    | 'list'
+    | 'add'
+    | 'claim'
+    | 'unclaim'
+    | 'complete'
+    | 'remove'
+    | 'milestone_add'
+    | 'milestone_done'
+    | 'milestone_remove';
+  readonly id?: string;
+  readonly title?: string;
+  readonly note?: string;
+  readonly kind?: WorldBoardItemKind;
+  readonly milestones?: readonly string[];
+  readonly milestoneId?: string;
+  readonly milestoneLabel?: string;
+  readonly source?: WorldBoardItemSource;
+  readonly claim?: boolean;
+}
+
+export type PlayWorldBoardResult =
+  | {
+      readonly ok: true;
+      readonly op: PlayWorldBoardArgs['op'];
+      readonly items?: readonly WorldBoardItem[];
+      readonly item?: WorldBoardItem;
+      readonly deduplicated?: boolean;
+      readonly allMilestonesDone?: boolean;
+      readonly renderedSummary: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | 'not-in-world'
+        | 'bad-args'
+        | 'not-found'
+        | 'already-done'
+        | 'board-full'
+        | 'milestone-not-found';
+      readonly detail?: string;
+    };
+
 export interface RegisterPlayToolsExtra {
   readonly registry?: GameAdapterRegistry;
   readonly actionLogs?: ActionLogStore;
   readonly goals?: PlayGoalStore;
   readonly worldNotesStore?: WorldNotesStore | null;
+  readonly worldBoardStore?: WorldBoardStore | null;
+  readonly entityDisplayName?: (entityId: string) => string | null;
   readonly now?: () => number;
   readonly isPlayerTrigger?: (pluginId: string, trigger: TriggerEnvelope) => boolean;
   readonly onDeepThinkRequested?: (entityId: string, turnId: string) => void;
@@ -334,14 +389,13 @@ const PLAY_CONSULT_PLAYBOOK_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 1,
       maxLength: 64,
-      description: '要整章查阅的指引章节 ID（见常驻「游玩指引目录」中的 sectionId）；与 query 二选一。',
+      description: '指引章节 ID；与 query 二选一。',
     },
     query: {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_PLAYBOOK_QUERY_MAX_CHARS,
-      description:
-        '按关键词检索游戏内建百科/资料（支持中英文名称、前置条件、制作或加工方法、来源与玩法机制）；与 sectionId 二选一。',
+      description: '按关键词检索百科（中英文/配方/来源/机制）；与 sectionId 二选一。',
     },
   },
   additionalProperties: false,
@@ -356,28 +410,28 @@ const PLAY_WORLD_NOTES_QUERY_PARAMETERS: JsonSchema = {
     prefix: {
       type: 'string',
       maxLength: PLAY_WORLD_NOTE_KEY_MAX_CHARS,
-      description: '可选按层次化命名空间前缀过滤（如 "base/" 或 "supply/"）。',
+      description: '可选前缀过滤（如 "base/"）。',
     },
     tag: {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_WORLD_NOTE_TAG_MAX_CHARS,
-      description: '可选按精确标签过滤。',
+      description: '可选精确标签。',
     },
     query: {
       type: 'string',
       maxLength: PLAY_PLAYBOOK_QUERY_MAX_CHARS,
-      description: '可选关键词过滤（匹配键名、正文与标签，空格分隔多词需同时命中）。',
+      description: '可选关键词（空格分隔 AND 匹配）。',
     },
     pinnedOnly: {
       type: 'boolean',
-      description: '设为 true 时仅返回置顶（pinned）笔记。',
+      description: '仅返回置顶笔记。',
     },
     limit: {
       type: 'integer',
       minimum: 1,
       maximum: PLAY_WORLD_NOTES_QUERY_MAX_LIMIT,
-      description: `可选返回条数上限（默认 ${String(PLAY_WORLD_NOTES_QUERY_DEFAULT_LIMIT)}，最大 ${String(PLAY_WORLD_NOTES_QUERY_MAX_LIMIT)}）。`,
+      description: `返回条数上限（默认 ${String(PLAY_WORLD_NOTES_QUERY_DEFAULT_LIMIT)}，最大 ${String(PLAY_WORLD_NOTES_QUERY_MAX_LIMIT)}）。`,
     },
   },
   additionalProperties: false,
@@ -390,7 +444,7 @@ const PLAY_WORLD_NOTES_GET_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_WORLD_NOTE_KEY_MAX_CHARS,
-      description: '要读取的世界功能笔记完整键名（如 "base/shelter_east"）。',
+      description: '笔记完整键名。',
     },
   },
   required: ['key'],
@@ -422,19 +476,17 @@ const PLAY_WORLD_NOTES_UPSERT_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 2,
       maxLength: PLAY_WORLD_NOTE_KEY_MAX_CHARS,
-      description:
-        '功能笔记键名（仅限小写 ASCII a-z0-9_.- 与 "/" 分层，长度 2–64，如 "shelters/birch_camp"、"home/main_house"、"landmarks/sheep_meadow"）；禁止写入系统前缀 regions/ 与 containers/。',
+      description: '笔记键名（小写 a-z0-9_.- 与 / 分层，禁写 regions/ 与 containers/）。',
     },
     value: {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_WORLD_NOTE_VALUE_MAX_CHARS,
-      description: `简洁可读的功能状态摘要（1–${String(PLAY_WORLD_NOTE_VALUE_MAX_CHARS)} 字，建议包含位置坐标与关键用途）。`,
+      description: `功能摘要（1–${String(PLAY_WORLD_NOTE_VALUE_MAX_CHARS)} 字，建议含坐标与用途）。`,
     },
     pinned: {
       type: 'boolean',
-      description:
-        '是否置顶到每回合上下文（默认 false）。仅当前有效的核心据点/庇护处建议设 true 且同时置顶不超过 3 条；搬家或拆毁后务必删除或取消置顶。',
+      description: '是否置顶（默认 false；仅有效核心据点设 true 且同时 <= 3 条，拆后删/取消）。',
     },
     tags: {
       type: 'array',
@@ -444,7 +496,7 @@ const PLAY_WORLD_NOTES_UPSERT_PARAMETERS: JsonSchema = {
         minLength: 1,
         maxLength: PLAY_WORLD_NOTE_TAG_MAX_CHARS,
       },
-      description: `可选分类标签数组（最多 ${String(PLAY_WORLD_NOTE_MAX_TAGS)} 项）。`,
+      description: `可选标签（<= ${String(PLAY_WORLD_NOTE_MAX_TAGS)} 项）。`,
     },
   },
   required: ['key', 'value'],
@@ -458,7 +510,7 @@ const PLAY_WORLD_NOTES_DELETE_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 2,
       maxLength: PLAY_WORLD_NOTE_KEY_MAX_CHARS,
-      description: '要遗忘删除的过期世界功能笔记完整键名（禁止删除系统前缀 regions/ 与 containers/）。',
+      description: '要删除的笔记键名（禁删 regions/ 与 containers/）。',
     },
   },
   required: ['key'],
@@ -471,17 +523,17 @@ const PLAY_READ_ACTION_LOG_PARAMETERS: JsonSchema = {
     sinceSeq: {
       type: 'integer',
       minimum: 0,
-      description: '可选增量游标：仅返回序号大于 sinceSeq 的记录。',
+      description: '可选增量游标：仅返回 > sinceSeq 的记录。',
     },
     limit: {
       type: 'integer',
       minimum: 1,
       maximum: PLAY_ACTION_LOG_READ_MAX_LIMIT,
-      description: `可选返回条数上限（默认 ${String(PLAY_ACTION_LOG_READ_DEFAULT_LIMIT)}，最大 ${String(PLAY_ACTION_LOG_READ_MAX_LIMIT)}）。`,
+      description: `返回条数上限（默认 ${String(PLAY_ACTION_LOG_READ_DEFAULT_LIMIT)}，最大 ${String(PLAY_ACTION_LOG_READ_MAX_LIMIT)}）。`,
     },
     kind: {
       enum: ['mode', 'task', 'acquire', 'craft', 'explore', 'safety', 'help', 'notice'],
-      description: '可选按行动分类过滤。',
+      description: '可选分类过滤。',
     },
   },
   additionalProperties: false,
@@ -494,24 +546,23 @@ const PLAY_SET_GOAL_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_GOAL_ID_MAX_CHARS,
-      description: '可选目标 ID；省略时由系统自动生成。',
+      description: '可选目标 ID。',
     },
     title: {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_GOAL_TITLE_MAX_CHARS,
-      description: '本阶段游玩目标的简洁自然语言标题。',
+      description: '目标标题。',
     },
     source: {
       enum: ['player', 'self'],
-      description:
-        '目标来源：明确来自玩家/用户指令传 player（完成或玩家取消前不可被自主覆盖）；自主规划传 self（默认 self）。',
+      description: '来源：玩家指令传 player（不可被自主覆盖），自主传 self（默认）。',
     },
     steps: {
       type: 'array',
       minItems: 0,
       maxItems: PLAY_GOAL_MAX_STEPS,
-      description: `有序子步骤列表（最多 ${String(PLAY_GOAL_MAX_STEPS)} 条；有限阶段性目标建议拆分为 1–${String(PLAY_GOAL_MAX_STEPS)} 步以便追踪与推进，仅持续性指令可省略或传空数组）。`,
+      description: `子步骤（最多 ${String(PLAY_GOAL_MAX_STEPS)} 步）。`,
       items: {
         type: 'object',
         properties: {
@@ -519,13 +570,13 @@ const PLAY_SET_GOAL_PARAMETERS: JsonSchema = {
             type: 'string',
             minLength: 1,
             maxLength: PLAY_GOAL_STEP_ID_MAX_CHARS,
-            description: '可选步骤 ID（同目标内唯一；省略时自动命名为 step-1..step-4）。',
+            description: '可选步骤 ID。',
           },
           label: {
             type: 'string',
             minLength: 1,
             maxLength: PLAY_GOAL_STEP_LABEL_MAX_CHARS,
-            description: '子步骤描述。',
+            description: '步骤描述。',
           },
           status: {
             enum: ['pending', 'in_progress', 'done', 'blocked'],
@@ -539,26 +590,25 @@ const PLAY_SET_GOAL_PARAMETERS: JsonSchema = {
     blocker: {
       type: ['string', 'null'],
       maxLength: PLAY_GOAL_BLOCKER_MAX_CHARS,
-      description: '可选阻塞说明；无阻塞时省略或传 null。',
+      description: '可选阻塞说明。',
     },
     pushAsSubgoal: {
       type: 'boolean',
-      description:
-        '设为 true 时不覆盖当前目标，而是把它暂存到上层目标栈并压入本前置子目标；本子目标全部步骤完成后会自动弹栈回到上层目标继续（最多 4 层）。',
+      description: '设为 true 时暂存当前目标并压入前置子目标（最多 4 层，完成后自动弹栈）。',
     },
     resumeReason: {
       type: ['string', 'null'],
       maxLength: PLAY_GOAL_BLOCKER_MAX_CHARS,
-      description: '配合 pushAsSubgoal=true 使用：一句话说明为何先挂起上层目标去解本前置子目标（方便弹栈后接续）。',
+      description: '配合 pushAsSubgoal=true 说明挂起原因。',
     },
     reason: {
       type: 'string',
       maxLength: PLAY_GOAL_BLOCKER_MAX_CHARS,
-      description: '可选原因说明；当替换已进入陈旧状态（长期无进展或全部阻塞）的目标时记录归档原因。',
+      description: '替换陈旧目标时的归档原因。',
     },
     deepThink: {
       type: 'boolean',
-      description: '本阶段涉及复杂规划、空间布局或多步统筹时设为 true，立即为本回合下一步启用高强度深度思考。',
+      description: '设为 true 为本回合下一步启用高强度深度思考。',
     },
   },
   required: ['title'],
@@ -572,23 +622,23 @@ const PLAY_UPDATE_GOAL_PARAMETERS: JsonSchema = {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_GOAL_ID_MAX_CHARS,
-      description: '可选目标 ID；若传入则须与当前活跃目标匹配。',
+      description: '可选目标 ID。',
     },
     stepId: {
       type: 'string',
       minLength: 1,
       maxLength: PLAY_GOAL_STEP_ID_MAX_CHARS,
-      description: '要更新状态的单个步骤 ID（须与 status 成对传入）。',
+      description: '要更新的单个步骤 ID（配 status）。',
     },
     status: {
       enum: ['pending', 'in_progress', 'done', 'blocked'],
-      description: '配合 stepId 使用的新步骤状态（pending / in_progress / done / blocked）。',
+      description: '新步骤状态。',
     },
     stepUpdates: {
       type: 'array',
       minItems: 1,
       maxItems: PLAY_GOAL_MAX_STEPS,
-      description: '批量更新多个步骤状态。',
+      description: '批量步骤更新。',
       items: {
         type: 'object',
         properties: {
@@ -596,7 +646,7 @@ const PLAY_UPDATE_GOAL_PARAMETERS: JsonSchema = {
             type: 'string',
             minLength: 1,
             maxLength: PLAY_GOAL_STEP_ID_MAX_CHARS,
-            description: '子步骤 ID。',
+            description: '步骤 ID。',
           },
           status: {
             enum: ['pending', 'in_progress', 'done', 'blocked'],
@@ -610,28 +660,28 @@ const PLAY_UPDATE_GOAL_PARAMETERS: JsonSchema = {
     blocker: {
       type: ['string', 'null'],
       maxLength: PLAY_GOAL_BLOCKER_MAX_CHARS,
-      description: '更新或清除阻塞原因（传 null 或空字符串清除）。',
+      description: '更新或传 null 清除阻塞原因。',
     },
     clear: {
       type: 'boolean',
-      description: '设为 true 时清理当前目标（未完成的玩家目标仅允许在玩家回合以 source=player 清理；配合 popSubgoal=true 则只放弃当前子目标并退回上层目标）。',
+      description: 'clear=true 清目标（未完成 player 目标仅玩家回合可清；配 popSubgoal 退栈）。',
     },
     popSubgoal: {
       type: 'boolean',
-      description: '配合 clear=true 使用：设为 true 时仅关闭当前前置子目标并手动弹栈恢复上层目标，不清空整条目标栈。',
+      description: '配合 clear=true 仅关闭当前子目标并弹栈恢复上层目标。',
     },
     source: {
       enum: ['player', 'self'],
-      description: '调用来源（清理未完成的非陈旧玩家目标时须为 player；若玩家目标已陈旧阻塞允许传 self 并附 reason 归档清理）。',
+      description: '调用来源（清非陈旧玩家目标须传 player；陈旧可传 self+reason）。',
     },
     reason: {
       type: 'string',
       maxLength: PLAY_GOAL_BLOCKER_MAX_CHARS,
-      description: '配合 clear=true 使用的可选原因说明；归档清理陈旧目标时记录原因。',
+      description: 'clear=true 归档清理陈旧目标的原因。',
     },
     deepThink: {
       type: 'boolean',
-      description: '接下来涉及复杂规划、空间布局或排障重整时设为 true，立即为本回合下一步启用高强度深度思考。',
+      description: '设为 true 为本回合下一步启用高强度深度思考。',
     },
   },
   additionalProperties: false,
@@ -695,8 +745,7 @@ export function registerPlayTools(
     (absorbed ?? []).some((t) => t.sourceKind === 'peer');
   const joinWorldTool = defineTool<PlayJoinWorldArgs, PlayJoinWorldResult>({
     name: PLAY_JOIN_WORLD_TOOL,
-    description:
-      '根据当前游玩情境中的候选世界 offerId 加入游戏世界；系统会自动使用已保存的私有身份或默认名称连接，无需提供地址或账号凭据。',
+    description: '按游玩情境 offerId 加入游戏世界（系统自动用已保存或默认身份，免地址凭据）。',
     parameters: PLAY_JOIN_WORLD_PARAMETERS,
     mode: 'write',
     loops: ['main'],
@@ -795,7 +844,7 @@ export function registerPlayTools(
 
   const leaveWorldTool = defineTool<PlayLeaveWorldArgs, PlayLeaveWorldResult>({
     name: PLAY_LEAVE_WORLD_TOOL,
-    description: '离开当前所在的游戏世界并断开角色连接（保留存档记录）。',
+    description: '离开当前游戏世界并断开连接（保留存档）。',
     parameters: PLAY_LEAVE_WORLD_PARAMETERS,
     mode: 'write',
     loops: ['main'],
@@ -826,8 +875,7 @@ export function registerPlayTools(
     const registry = extra.registry;
     const consultPlaybookTool = defineTool<PlayConsultPlaybookArgs, PlayConsultPlaybookToolResult>({
       name: PLAY_CONSULT_PLAYBOOK_TOOL,
-      description:
-        '按 sectionId 查阅指定指引章节，或按 query 检索当前游戏世界提供的只读百科/资料（查制作/加工条件、物品来源、前提条件与玩法规则），再自行制定或拆分目标链，避免盲猜。',
+      description: '按 sectionId 查指引章节，或按 query 搜游戏只读百科（配方/条件/规则）。',
       parameters: PLAY_CONSULT_PLAYBOOK_PARAMETERS,
       mode: 'read',
       loops: ['main'],
@@ -938,8 +986,7 @@ export function registerPlayTools(
     const actionLogs = extra.actionLogs;
     const readActionLogTool = defineTool<PlayReadActionLogArgs, PlayReadActionLogResult>({
       name: PLAY_READ_ACTION_LOG_TOOL,
-      description:
-        '回看自己本场在游戏世界里的近期语义行动日志（如持续模式进展、采集制作、脱困与求助结果），保持言行一致。',
+      description: '回看本场游戏近期语义行动日志，保持言行一致。',
       parameters: PLAY_READ_ACTION_LOG_PARAMETERS,
       mode: 'read',
       loops: ['main'],
@@ -990,8 +1037,7 @@ export function registerPlayTools(
     const worldNotesStore = extra.worldNotesStore;
     const queryWorldNotesTool = defineTool<PlayWorldNotesQueryArgs, PlayWorldNotesQueryResult>({
       name: PLAY_WORLD_NOTES_QUERY_TOOL,
-      description:
-        '按命名空间前缀、标签、关键词或置顶标记检索当前所在游戏世界的个人功能笔记（Level 1 按需筛选，用于查阅完整清单与据点/物资备忘）。',
+      description: '按前缀/标签/关键词/置顶检索当前世界个人笔记（Level 1）。',
       parameters: PLAY_WORLD_NOTES_QUERY_PARAMETERS,
       mode: 'read',
       loops: ['main'],
@@ -1054,8 +1100,7 @@ export function registerPlayTools(
 
     const getWorldNoteTool = defineTool<PlayWorldNotesGetArgs, PlayWorldNotesGetResult>({
       name: PLAY_WORLD_NOTES_GET_TOOL,
-      description:
-        '按精确键名读取当前所在游戏世界的一条功能笔记详情（Level 2 精确读取）。',
+      description: '按精确键名读取当前世界单条笔记详情（Level 2）。',
       parameters: PLAY_WORLD_NOTES_GET_PARAMETERS,
       mode: 'read',
       loops: ['main'],
@@ -1107,8 +1152,7 @@ export function registerPlayTools(
 
     const upsertWorldNoteTool = defineTool<PlayWorldNotesUpsertArgs, PlayWorldNotesUpsertResult>({
       name: PLAY_WORLD_NOTES_UPSERT_TOOL,
-      description:
-        '记录或更新当前所在游戏世界的一条功能笔记（如庇护所、新家、地标或重要经验）；核心且仍有效的据点可设 pinned=true 置顶。搬家、拆除或失效后务必及时覆写或用 play_world_notes_delete 删除，避免过时错误记忆。',
+      description: '记录或更新当前世界功能笔记（核心据点可设 pinned=true）；失效务必删除或覆写。',
       parameters: PLAY_WORLD_NOTES_UPSERT_PARAMETERS,
       mode: 'write',
       loops: ['main'],
@@ -1167,8 +1211,7 @@ export function registerPlayTools(
 
     const deleteWorldNoteTool = defineTool<PlayWorldNotesDeleteArgs, PlayWorldNotesDeleteResult>({
       name: PLAY_WORLD_NOTES_DELETE_TOOL,
-      description:
-        '按完整键名遗忘并删除当前所在游戏世界的一条过时功能笔记（例如旧临时庇护所已拆毁、搬家离场或资源点已枯竭时清理，防止后续决策受过时记录误导）。',
+      description: '按完整键名删除过时世界笔记，防后续决策误导。',
       parameters: PLAY_WORLD_NOTES_DELETE_PARAMETERS,
       mode: 'write',
       loops: ['main'],
@@ -1226,7 +1269,7 @@ export function registerPlayTools(
     const setGoalTool = defineTool<PlaySetGoalArgs, PlaySetGoalResult>({
       name: PLAY_SET_GOAL_TOOL,
       description:
-        '设立或替换当前游戏会话目标与子步骤（最多 4 步），也支持用 pushAsSubgoal=true 把前置子目标压入目标栈（最多 4 层）。不确定所需材料、工具、设施或制作条件时，应先调用 play_consult_playbook（按 query 查百科或按 sectionId 读章节），再自己规划并将缺口压入子目标去解决，完成后会自动回到上层目标继续；存在未完成的玩家指令目标（source=player）时，自主目标不可直接覆盖，但可用 pushAsSubgoal=true 压入完成它所需的前置子目标。',
+        '设/换目标（<=4步）或 pushAsSubgoal=true 压前置子目标（不覆未完成 player 目标；缺料先查 play_consult_playbook）。',
       parameters: PLAY_SET_GOAL_PARAMETERS,
       mode: 'write',
       loops: ['main'],
@@ -1320,8 +1363,7 @@ export function registerPlayTools(
 
     const updateGoalTool = defineTool<PlayUpdateGoalArgs, PlayUpdateGoalResult>({
       name: PLAY_UPDATE_GOAL_TOOL,
-      description:
-        '更新当前游戏会话目标的步骤状态（pending/in_progress/done/blocked）、阻塞说明，或清理/弹出目标。当有上层目标在栈中且当前子目标全部步骤都变成 done 时会自动弹栈回到上层目标继续；仅在确实无法通过拆子目标解决的外部硬障碍时才标 blocked。',
+      description: '更新目标步骤/阻塞或清理弹栈（子目标全 done 自动退栈；仅外部硬障碍标 blocked）。',
       parameters: PLAY_UPDATE_GOAL_PARAMETERS,
       mode: 'write',
       loops: ['main'],
@@ -1555,6 +1597,280 @@ export function registerPlayTools(
     extraDisposers.push(ctx.tools.register(updateGoalTool));
   }
 
+  if (extra.worldBoardStore !== undefined && extra.worldBoardStore !== null) {
+    const boardStore = extra.worldBoardStore;
+    const PLAY_WORLD_BOARD_PARAMETERS: JsonSchema = {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: [
+            'list',
+            'add',
+            'claim',
+            'unclaim',
+            'complete',
+            'remove',
+            'milestone_add',
+            'milestone_done',
+            'milestone_remove',
+          ],
+          description:
+            '操作：list 查看完整清单 | add 新增 | claim 认领 | unclaim 释放 | complete 完成 | remove 删除 | milestone_add 添加里程碑 | milestone_done 完成里程碑 | milestone_remove 删除里程碑。',
+        },
+        id: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 24,
+          description: '条目 ID（claim/unclaim/complete/remove 及 milestone_* 必填）。',
+        },
+        title: {
+          type: 'string',
+          minLength: 1,
+          maxLength: WORLD_BOARD_TITLE_MAX_CHARS,
+          description: '标题（add 必填，1–80 字）。',
+        },
+        note: {
+          type: 'string',
+          maxLength: WORLD_BOARD_NOTE_MAX_CHARS,
+          description: '可选备注/坐标（<= 200 字）。',
+        },
+        kind: {
+          type: 'string',
+          enum: ['wish', 'project'],
+          description: '条目类型：wish 普通心愿（默认）| project 远期企划（静默留底，闲时按里程碑轻声提示）。',
+        },
+        milestones: {
+          type: 'array',
+          items: {
+            type: 'string',
+            minLength: 1,
+            maxLength: WORLD_BOARD_MILESTONE_MAX_CHARS,
+          },
+          description: `add 远期企划时的初始前置里程碑列表（数量不限，每条 <= ${String(WORLD_BOARD_MILESTONE_MAX_CHARS)} 字）。`,
+        },
+        milestoneId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 16,
+          description: '里程碑 ID，如 m1（milestone_done/milestone_remove 必填）。',
+        },
+        milestoneLabel: {
+          type: 'string',
+          minLength: 1,
+          maxLength: WORLD_BOARD_MILESTONE_MAX_CHARS,
+          description: `新里程碑描述（milestone_add 必填，<= ${String(WORLD_BOARD_MILESTONE_MAX_CHARS)} 字）。`,
+        },
+        source: {
+          type: 'string',
+          enum: ['player', 'companion'],
+          description: '来源标记（player / companion，默认自动判定）。',
+        },
+        claim: {
+          type: 'boolean',
+          description: 'add 时顺手认领（默认 false）。',
+        },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    };
+
+    const worldBoardTool = defineTool<PlayWorldBoardArgs, PlayWorldBoardResult>({
+      name: PLAY_WORLD_BOARD_TOOL,
+      description:
+        '读写同世界共享心愿板与远期企划（list/add/claim/unclaim/complete/remove 及 milestone_add/milestone_done/milestone_remove）。',
+      parameters: PLAY_WORLD_BOARD_PARAMETERS,
+      mode: 'write',
+      loops: ['main'],
+      async execute(args: PlayWorldBoardArgs, exec: ToolExecContext): Promise<PlayWorldBoardResult> {
+        const active = resolveVerifiedGoalBinding(exec.entityId);
+        if (active === null) {
+          return { ok: false, reason: 'not-in-world' };
+        }
+        if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+          return { ok: false, reason: 'bad-args', detail: '参数必须是对象' };
+        }
+        const op = args.op;
+        const scopeDisplay =
+          (exec as { readonly scope?: { readonly config?: { readonly displayName?: unknown } } })
+            .scope?.config?.displayName;
+        const displayRaw =
+          (typeof scopeDisplay === 'string' && scopeDisplay.trim() !== ''
+            ? scopeDisplay.trim()
+            : extra.entityDisplayName?.(exec.entityId)?.trim()) || exec.entityId;
+
+        if (op === 'list') {
+          const items = await boardStore.list(active.pluginId, active.worldKey);
+          return {
+            ok: true,
+            op: 'list',
+            items,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              '当前世界心愿板为空，可用 op="add" 记下日常心愿或 kind="project" 的远期企划。',
+          };
+        }
+
+        if (op === 'add') {
+          const title = typeof args.title === 'string' ? args.title : '';
+          const inferredSource: WorldBoardItemSource =
+            args.source === 'player' || args.source === 'companion'
+              ? args.source
+              : canClaimPlayerGoalSource(exec, active.pluginId, extra.isPlayerTrigger)
+                ? 'player'
+                : 'companion';
+          const kind: WorldBoardItemKind | undefined =
+            args.kind === 'wish' || args.kind === 'project' ? args.kind : undefined;
+          const milestones = Array.isArray(args.milestones)
+            ? args.milestones.filter((m): m is string => typeof m === 'string')
+            : undefined;
+          const res = await boardStore.add(active.pluginId, active.worldKey, {
+            title,
+            ...(typeof args.note === 'string' ? { note: args.note } : {}),
+            ...(kind !== undefined ? { kind } : {}),
+            ...(milestones !== undefined ? { milestones } : {}),
+            source: inferredSource,
+            entityId: exec.entityId,
+            entityName: displayRaw,
+            ...(args.claim === true ? { claim: true } : {}),
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'add',
+            item: res.item,
+            ...(res.deduplicated ? { deduplicated: true } : {}),
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已登记 #${res.item.id} ${res.item.title}`,
+          };
+        }
+
+        if (op === 'claim') {
+          const res = await boardStore.claim(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+            entityId: exec.entityId,
+            entityName: displayRaw,
+            ...(typeof args.note === 'string' ? { note: args.note } : {}),
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'claim',
+            item: res.item,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已认领 #${res.item.id} ${res.item.title}`,
+          };
+        }
+
+        if (op === 'unclaim') {
+          const res = await boardStore.unclaim(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+            ...(typeof args.note === 'string' ? { note: args.note } : {}),
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'unclaim',
+            item: res.item,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已释放 #${res.item.id} ${res.item.title}`,
+          };
+        }
+
+        if (op === 'complete') {
+          const res = await boardStore.complete(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+            entityId: exec.entityId,
+            entityName: displayRaw,
+            ...(typeof args.note === 'string' ? { note: args.note } : {}),
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'complete',
+            item: res.item,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已完成 #${res.item.id} ${res.item.title}`,
+          };
+        }
+
+        if (op === 'remove') {
+          const res = await boardStore.remove(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'remove',
+            item: res.item,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已移除 #${res.item.id} ${res.item.title}`,
+          };
+        }
+
+        if (op === 'milestone_add') {
+          const res = await boardStore.addMilestone(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+            label: typeof args.milestoneLabel === 'string' ? args.milestoneLabel : '',
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'milestone_add',
+            item: res.item,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已为 #${res.item.id} 添加里程碑`,
+          };
+        }
+
+        if (op === 'milestone_done') {
+          const res = await boardStore.completeMilestone(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+            milestoneId: typeof args.milestoneId === 'string' ? args.milestoneId : '',
+            entityName: displayRaw,
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'milestone_done',
+            item: res.item,
+            ...(res.allMilestonesDone !== undefined
+              ? { allMilestonesDone: res.allMilestonesDone }
+              : {}),
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已完成 #${res.item.id} 的里程碑`,
+          };
+        }
+
+        if (op === 'milestone_remove') {
+          const res = await boardStore.removeMilestone(active.pluginId, active.worldKey, {
+            id: typeof args.id === 'string' ? args.id : '',
+            milestoneId: typeof args.milestoneId === 'string' ? args.milestoneId : '',
+          });
+          if (!res.ok) return { ok: false, reason: res.reason, detail: res.detail };
+          return {
+            ok: true,
+            op: 'milestone_remove',
+            item: res.item,
+            renderedSummary:
+              boardStore.renderFullListSummary(active.pluginId, active.worldKey) ??
+              `已移除 #${res.item.id} 的里程碑`,
+          };
+        }
+
+        return { ok: false, reason: 'bad-args', detail: `未知 op: ${String(op)}` };
+      },
+    });
+    extraDisposers.push(ctx.tools.register(worldBoardTool));
+  }
+
   const disposeJoin = ctx.tools.register(joinWorldTool);
   const disposeLeave = ctx.tools.register(leaveWorldTool);
   const disposeRestrict = ctx.tools.restrict(
@@ -1569,9 +1885,14 @@ export function registerPlayTools(
         tool.name !== PLAY_WORLD_NOTES_QUERY_TOOL &&
         tool.name !== PLAY_WORLD_NOTES_GET_TOOL &&
         tool.name !== PLAY_WORLD_NOTES_UPSERT_TOOL &&
-        tool.name !== PLAY_WORLD_NOTES_DELETE_TOOL
+        tool.name !== PLAY_WORLD_NOTES_DELETE_TOOL &&
+        tool.name !== PLAY_WORLD_BOARD_TOOL
       ) {
         return true;
+      }
+
+      if (restrictCtx.trigger.meta['channel'] === 'group') {
+        return false;
       }
 
       const entityId = restrictCtx.scope.entityId;
@@ -1588,7 +1909,8 @@ export function registerPlayTools(
         tool.name === PLAY_WORLD_NOTES_QUERY_TOOL ||
         tool.name === PLAY_WORLD_NOTES_GET_TOOL ||
         tool.name === PLAY_WORLD_NOTES_UPSERT_TOOL ||
-        tool.name === PLAY_WORLD_NOTES_DELETE_TOOL
+        tool.name === PLAY_WORLD_NOTES_DELETE_TOOL ||
+        tool.name === PLAY_WORLD_BOARD_TOOL
       ) {
         return (
           resolveVerifiedGoalBinding(entityId) !== null &&

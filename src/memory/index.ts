@@ -24,6 +24,13 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import type {
+  MemoryDetailItemView,
+  MemoryDigestKind,
+  MemoryDigestView,
+  MemoryDirectoryEntryView,
+  MemoryReadDetailsInputView,
+  MemoryReadDetailsResultView,
+  MemoryRetrievalMode,
   ReflectionExperiment,
   ReflectionExperimentInput,
   ReflectionExperimentReference,
@@ -36,6 +43,28 @@ import type {
 } from '@wisp/plugin-api';
 
 import { WispError } from '../kernel/errors.js';
+import {
+  LocalOnnxEmbedder,
+  encodeFloat32Vector,
+  type MemoryEmbedder,
+  type MemoryEmbedderStatus,
+} from './embedder.js';
+
+export {
+  BertWordPieceTokenizer,
+  LocalOnnxEmbedder,
+  DEFAULT_EMBEDDING_DIMS,
+  DEFAULT_EMBEDDING_MODEL_ID,
+  DEFAULT_EMBEDDING_MODEL_SLUG,
+  BGE_ZH_QUERY_PREFIX,
+  encodeFloat32Vector,
+  decodeFloat32Vector,
+  dotProductNormalized,
+  normalizeL2,
+  type LocalOnnxEmbedderOptions,
+  type MemoryEmbedder,
+  type MemoryEmbedderStatus,
+} from './embedder.js';
 
 export interface WorkerInfo {
   readonly nodeVersion: string;
@@ -47,6 +76,26 @@ export interface WorkerInfo {
   readonly workerPath: string;
 }
 
+export interface MemoryEmbeddingStatusSnapshot {
+  readonly status: MemoryEmbedderStatus | 'disabled';
+  readonly modelId: string | null;
+  readonly dimensions: number | null;
+  readonly lastError: string | null;
+}
+
+export interface MemoryStoreOptions {
+  /** 可选自定义向量引擎注入（优先级最高，供离线测试或自定义后端使用）。 */
+  readonly embedder?: MemoryEmbedder | null;
+  /** 开启本地 ONNX 向量引擎时用于缓存模型的数据目录（`<dataDir>/models/embeddings/`）。 */
+  readonly dataDir?: string;
+  /** 是否默认启用本地 ONNX 中文向量引擎（默认 false，仅在传入 `dataDir` 且显式启用时创建）。 */
+  readonly enableLocalEmbeddings?: boolean;
+  /** 可选：本地向量模型未缓存时是否自动后台下载（默认 true）。 */
+  readonly autoDownloadEmbeddings?: boolean;
+  /** 可选日志回调。 */
+  readonly onLog?: (level: 'info' | 'warn', message: string) => void;
+}
+
 export interface MemoryOwnerInspection {
   readonly ownerId: string;
   readonly threadId: number;
@@ -55,6 +104,7 @@ export interface MemoryOwnerInspection {
   readonly ownerInDb: string;
   readonly fts5Enabled?: boolean;
   readonly ftsCount?: number;
+  readonly embeddingsCount?: number;
   readonly counts: Readonly<Record<string, number>>;
 }
 
@@ -129,6 +179,7 @@ export type MemoryTrustKind = 'user_statement' | 'self_observation' | 'peer_stat
 export const MAX_EPISODES = 500;
 export const MAX_FACTS = 500;
 export const MAX_PROFILE_KV = 64;
+export const MAX_MEMORY_DIGESTS = 128;
 export const MAX_REFLECTION_EXPERIMENTS = 128;
 export const MAX_REFLECTION_TRIALS = 3000;
 export const MAX_REFLECTION_INSIGHTS = 64;
@@ -172,6 +223,9 @@ export interface Fact {
   readonly status: string;
   readonly trustKind: string;
   readonly gameId?: string | null;
+  readonly topic?: string;
+  readonly title?: string;
+  readonly tags?: readonly string[];
 }
 
 export interface MemoryEpisode {
@@ -185,7 +239,16 @@ export interface MemoryEpisode {
   readonly emotionTag: string | null;
   readonly createdAtMs: number;
   readonly status: string;
+  readonly topic?: string;
+  readonly title?: string;
+  readonly tags?: readonly string[];
 }
+
+export type MemoryDigest = MemoryDigestView;
+export type MemoryDirectoryEntry = MemoryDirectoryEntryView;
+export type MemoryDetailItem = MemoryDetailItemView;
+export type MemoryReadDetailsInput = MemoryReadDetailsInputView;
+export type MemoryReadDetailsResult = MemoryReadDetailsResultView;
 
 export interface MemoryProfileItem {
   readonly profileKey: string;
@@ -208,12 +271,17 @@ export interface MemoryRecallInput {
   readonly maxEpisodes?: number;
   readonly recentEpisodeWindowMs?: number;
   readonly maxProfileItems?: number;
+  readonly topicPrefix?: string;
+  readonly maxDigests?: number;
 }
 
 export interface MemoryRecallResult {
   readonly profile: readonly MemoryProfileItem[];
   readonly recentEpisodes: readonly MemoryEpisode[];
   readonly matchedMemories: readonly MatchedMemoryItem[];
+  readonly directory?: readonly MemoryDirectoryEntry[];
+  readonly digests?: readonly MemoryDigest[];
+  readonly retrievalMode?: MemoryRetrievalMode;
 }
 
 export type MemoryAppend =
@@ -246,6 +314,9 @@ export type MemoryAppend =
       readonly createdAtMs: number;
       readonly trustKind: MemoryTrustKind;
       readonly gameId?: string | null;
+      readonly topic?: string;
+      readonly title?: string;
+      readonly tags?: readonly string[];
     }
   | {
       readonly kind: 'episode';
@@ -258,6 +329,9 @@ export type MemoryAppend =
       readonly salienceCount: number;
       readonly emotionTag?: string | null;
       readonly createdAtMs: number;
+      readonly topic?: string;
+      readonly title?: string;
+      readonly tags?: readonly string[];
     }
   | {
       readonly kind: 'profile_upsert';
@@ -290,6 +364,9 @@ const APPEND_KEYS: Readonly<Record<MemoryAppend['kind'], readonly string[]>> = {
     'createdAtMs',
     'trustKind',
     'gameId',
+    'topic',
+    'title',
+    'tags',
   ],
   episode: [
     'kind',
@@ -302,6 +379,9 @@ const APPEND_KEYS: Readonly<Record<MemoryAppend['kind'], readonly string[]>> = {
     'salienceCount',
     'emotionTag',
     'createdAtMs',
+    'topic',
+    'title',
+    'tags',
   ],
   profile_upsert: [
     'kind',
@@ -321,6 +401,8 @@ const RECALL_KEYS: ReadonlySet<string> = new Set([
   'maxEpisodes',
   'recentEpisodeWindowMs',
   'maxProfileItems',
+  'topicPrefix',
+  'maxDigests',
 ]);
 
 function assertPlainObject(value: unknown, where: string): void {
@@ -365,6 +447,77 @@ export class MemoryStore {
    */
   #mgmtPending = new Map<string, PendingCall>();
   #faultedReason: string | null = null;
+  #embedder: MemoryEmbedder | null = null;
+  #ownsEmbedder = false;
+  #activePorts = new Map<string, OwnerPort>();
+
+  constructor(options?: MemoryStoreOptions) {
+    if (options?.embedder !== undefined) {
+      this.#embedder = options.embedder;
+      this.#ownsEmbedder = false;
+    } else if (
+      options?.enableLocalEmbeddings === true &&
+      typeof options.dataDir === 'string' &&
+      options.dataDir.trim() !== '' &&
+      process.env['WISP_MEMORY_DISABLE_EMBEDDINGS'] !== '1'
+    ) {
+      this.#embedder = new LocalOnnxEmbedder({
+        dataDir: options.dataDir,
+        ...(options.autoDownloadEmbeddings !== undefined
+          ? { autoDownload: options.autoDownloadEmbeddings }
+          : {}),
+        ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
+      });
+      this.#ownsEmbedder = true;
+    }
+  }
+
+  get embedder(): MemoryEmbedder | null {
+    return this.#embedder;
+  }
+
+  get embeddingStatus(): MemoryEmbeddingStatusSnapshot {
+    if (this.#embedder === null) {
+      return {
+        status: 'disabled',
+        modelId: null,
+        dimensions: null,
+        lastError: null,
+      };
+    }
+    return {
+      status: this.#embedder.status,
+      modelId: this.#embedder.modelId,
+      dimensions: this.#embedder.dimensions,
+      lastError: this.#embedder.lastError,
+    };
+  }
+
+  /** 后台非阻塞预热本地向量引擎，就绪后自动为已打开 owner 补齐存量记忆向量。 */
+  async warmupEmbeddings(): Promise<boolean> {
+    const emb = this.#embedder;
+    if (emb === null) return false;
+    const ready = await emb.ensureReady();
+    if (!ready) return false;
+    for (const port of this.#activePorts.values()) {
+      void port.backfillMissingEmbeddings(64).catch(() => undefined);
+    }
+    return true;
+  }
+
+  /** 内部使用：登记已打开的 owner 端口（供向量预热后自动补齐）。 */
+  registerOpenPort(port: OwnerPort): void {
+    this.#activePorts.set(port.ownerId, port);
+    if (this.#embedder !== null && this.#embedder.status === 'ready') {
+      void port.backfillMissingEmbeddings(64).catch(() => undefined);
+    }
+  }
+
+  unregisterOpenPort(ownerId: string, port: OwnerPort): void {
+    if (this.#activePorts.get(ownerId) === port) {
+      this.#activePorts.delete(ownerId);
+    }
+  }
 
   static workerScriptUrl(): URL {
     // 编译路径用 ESM 相对 dist 模块定位，不依赖 cwd。
@@ -567,7 +720,9 @@ export class MemoryStore {
       throw err;
     }
 
-    return new OwnerPort(ownerId, channel.port1, this);
+    const port = new OwnerPort(ownerId, channel.port1, this);
+    this.registerOpenPort(port);
+    return port;
   }
 
   /** 管理读：直接从 worker 拉 owner 的库内状态（不经过句柄，也不给 Actor 用）。 */
@@ -610,6 +765,9 @@ export class MemoryStore {
           ownerInDb: String(info['ownerInDb'] ?? ''),
           ...(typeof info['fts5Enabled'] === 'boolean' ? { fts5Enabled: info['fts5Enabled'] } : {}),
           ...(typeof info['ftsCount'] === 'number' ? { ftsCount: info['ftsCount'] } : {}),
+          ...(typeof info['embeddingsCount'] === 'number'
+            ? { embeddingsCount: info['embeddingsCount'] }
+            : {}),
           counts: (info['counts'] as Record<string, number>) ?? {},
         });
       });
@@ -687,6 +845,10 @@ export class MemoryStore {
   }
 
   async stop(): Promise<void> {
+    this.#activePorts.clear();
+    if (this.#ownsEmbedder && this.#embedder !== null) {
+      await this.#embedder.dispose().catch(() => undefined);
+    }
     const worker = this.#worker;
     if (worker === null) return;
     this.#worker = null;
@@ -709,6 +871,8 @@ export class OwnerPort {
   readonly #store: MemoryStore;
   #closed = false;
   readonly #pending = new Map<string, PendingCall>();
+  readonly #bgEmbedTasks = new Set<Promise<void>>();
+  #backfillInFlight: Promise<number> | null = null;
 
   constructor(ownerId: string, port: MessagePort, store: MemoryStore) {
     this.ownerId = ownerId;
@@ -771,9 +935,99 @@ export class OwnerPort {
     });
   }
 
+  getEmbedder(): MemoryEmbedder | null {
+    return this.#store.embedder;
+  }
+
+  scheduleItemEmbedding(
+    itemKind: 'fact' | 'episode' | 'digest',
+    itemId: string,
+    text: string,
+  ): void {
+    const emb = this.#store.embedder;
+    if (this.#closed || emb === null || emb.status !== 'ready') return;
+    const trimmed = text.trim();
+    if (trimmed === '') return;
+    const task = (async () => {
+      try {
+        const vec = await emb.embed(trimmed, 'passage');
+        if (vec === null || this.#closed) return;
+        await this.call('storeEmbedding', {
+          itemKind,
+          itemId,
+          modelId: emb.modelId,
+          dims: vec.length,
+          vectorBytes: encodeFloat32Vector(vec),
+          updatedAtMs: Date.now(),
+        });
+      } catch {
+        /* 向量补建失败绝不影响主路径 */
+      }
+    })();
+    this.#bgEmbedTasks.add(task);
+    void task.finally(() => {
+      this.#bgEmbedTasks.delete(task);
+    });
+  }
+
+  async flushEmbeddings(): Promise<void> {
+    if (this.#backfillInFlight !== null) {
+      await this.#backfillInFlight.catch(() => 0);
+    }
+    while (this.#bgEmbedTasks.size > 0) {
+      await Promise.all([...this.#bgEmbedTasks]);
+    }
+  }
+
+  async backfillMissingEmbeddings(limit = 64): Promise<number> {
+    const emb = this.#store.embedder;
+    if (this.#closed || emb === null || emb.status !== 'ready') return 0;
+    if (this.#backfillInFlight !== null) return await this.#backfillInFlight;
+    const task = (async () => {
+      let stored = 0;
+      try {
+        const res = (await this.call('listMissingEmbeddings', {
+          modelId: emb.modelId,
+          limit: Math.max(1, Math.min(200, Math.trunc(limit))),
+        })) as {
+          items?: ReadonlyArray<{
+            readonly itemKind: 'fact' | 'episode' | 'digest';
+            readonly itemId: string;
+            readonly text: string;
+          }>;
+        };
+        const items = Array.isArray(res.items) ? res.items : [];
+        for (const it of items) {
+          if (this.#closed || emb.status !== 'ready') break;
+          const vec = await emb.embed(it.text, 'passage');
+          if (vec === null || this.#closed) continue;
+          const r = (await this.call('storeEmbedding', {
+            itemKind: it.itemKind,
+            itemId: it.itemId,
+            modelId: emb.modelId,
+            dims: vec.length,
+            vectorBytes: encodeFloat32Vector(vec),
+            updatedAtMs: Date.now(),
+          })) as { stored?: boolean };
+          if (r?.stored === true) stored += 1;
+        }
+      } catch {
+        /* 后台回填 fail-open */
+      }
+      return stored;
+    })();
+    this.#backfillInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.#backfillInFlight === task) this.#backfillInFlight = null;
+    }
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#store.unregisterOpenPort(this.ownerId, this);
     try {
       this.#port.close();
     } catch {
@@ -878,7 +1132,16 @@ export class MemoryHandle {
         createdAtMs: f.createdAtMs,
         trustKind: f.trustKind,
         ...(f.gameId === undefined ? {} : { gameId: f.gameId }),
+        ...(f.topic === undefined ? {} : { topic: f.topic }),
+        ...(f.title === undefined ? {} : { title: f.title }),
+        ...(f.tags === undefined ? {} : { tags: [...f.tags] }),
       });
+      const embedText = [
+        f.content,
+        ...(typeof f.topic === 'string' && f.topic !== '' && f.topic !== 'general' ? [f.topic] : []),
+        ...(Array.isArray(f.tags) && f.tags.length > 0 ? [f.tags.join(' ')] : []),
+      ].join(' ');
+      this.#port.scheduleItemEmbedding('fact', f.factId, embedText);
       return;
     }
     if (kind === 'episode') {
@@ -899,7 +1162,7 @@ export class MemoryHandle {
       ) {
         throw new WispError('INVALID_PARAMS', 'append.salienceCount 必须是非负整数');
       }
-      await this.#port.call('appendEpisode', {
+      const res = (await this.#port.call('appendEpisode', {
         episodeId: ep.episodeId,
         summary: ep.summary,
         sessionId: ep.sessionId,
@@ -909,7 +1172,19 @@ export class MemoryHandle {
         ...(ep.gameId === undefined ? {} : { gameId: ep.gameId }),
         ...(ep.worldLabel === undefined ? {} : { worldLabel: ep.worldLabel }),
         ...(ep.emotionTag === undefined ? {} : { emotionTag: ep.emotionTag }),
-      });
+        ...(ep.topic === undefined ? {} : { topic: ep.topic }),
+        ...(ep.title === undefined ? {} : { title: ep.title }),
+        ...(ep.tags === undefined ? {} : { tags: [...ep.tags] }),
+      })) as { inserted?: boolean };
+      if (res?.inserted !== false) {
+        const embedText = [
+          ep.summary,
+          ...(typeof ep.emotionTag === 'string' && ep.emotionTag !== '' ? [ep.emotionTag] : []),
+          ...(typeof ep.topic === 'string' && ep.topic !== '' && ep.topic !== 'story' ? [ep.topic] : []),
+          ...(Array.isArray(ep.tags) && ep.tags.length > 0 ? [ep.tags.join(' ')] : []),
+        ].join(' ');
+        this.#port.scheduleItemEmbedding('episode', ep.episodeId, embedText);
+      }
       return;
     }
     const p = entry as Extract<MemoryAppend, { kind: 'profile_upsert' }>;
@@ -953,6 +1228,7 @@ export class MemoryHandle {
       'maxEpisodes',
       'recentEpisodeWindowMs',
       'maxProfileItems',
+      'maxDigests',
     ] as const) {
       const val = rec[optKey];
       if (val === undefined) continue;
@@ -961,28 +1237,189 @@ export class MemoryHandle {
       }
       args[optKey] = val;
     }
+    if (rec['topicPrefix'] !== undefined) {
+      if (typeof rec['topicPrefix'] !== 'string') {
+        throw new WispError('INVALID_PARAMS', 'recall.topicPrefix 必须是字符串');
+      }
+      args['topicPrefix'] = rec['topicPrefix'];
+    }
+
+    const emb = this.#port.getEmbedder();
+    const queryStr = (rec['query'] as string).trim();
+    if (emb !== null && emb.status === 'ready' && queryStr !== '') {
+      const qVec = await emb.embed(queryStr, 'query');
+      if (qVec !== null) {
+        args['queryVectorBytes'] = encodeFloat32Vector(qVec);
+        args['embeddingModelId'] = emb.modelId;
+        args['embeddingDims'] = qVec.length;
+      }
+    }
+
     const raw = (await this.#port.call('recall', args)) as MemoryRecallResult;
+    const directory = Array.isArray(raw.directory)
+      ? Object.freeze(
+          raw.directory.map((d) =>
+            Object.freeze({
+              ...d,
+              sampleTitles: Object.freeze([...d.sampleTitles]),
+            }),
+          ),
+        )
+      : Object.freeze([]);
+    const digests = Array.isArray(raw.digests)
+      ? Object.freeze(raw.digests.map((d) => Object.freeze({ ...d })))
+      : Object.freeze([]);
     return Object.freeze({
       profile: Object.freeze(raw.profile.map((p) => Object.freeze({ ...p }))),
       recentEpisodes: Object.freeze(
         raw.recentEpisodes.map((e) =>
-          Object.freeze({ ...e, sourceEventIds: Object.freeze([...e.sourceEventIds]) }),
+          Object.freeze({
+            ...e,
+            sourceEventIds: Object.freeze([...e.sourceEventIds]),
+            ...(e.tags !== undefined ? { tags: Object.freeze([...e.tags]) } : {}),
+          }),
         ),
       ),
       matchedMemories: Object.freeze(
         raw.matchedMemories.map((m) =>
           m.kind === 'fact'
-            ? Object.freeze({ kind: 'fact' as const, fact: Object.freeze({ ...m.fact }) })
+            ? Object.freeze({
+                kind: 'fact' as const,
+                fact: Object.freeze({
+                  ...m.fact,
+                  ...(m.fact.tags !== undefined ? { tags: Object.freeze([...m.fact.tags]) } : {}),
+                }),
+              })
             : Object.freeze({
                 kind: 'episode' as const,
                 episode: Object.freeze({
                   ...m.episode,
                   sourceEventIds: Object.freeze([...m.episode.sourceEventIds]),
+                  ...(m.episode.tags !== undefined
+                    ? { tags: Object.freeze([...m.episode.tags]) }
+                    : {}),
                 }),
               }),
         ),
       ),
+      directory,
+      digests,
+      ...(raw.retrievalMode !== undefined ? { retrievalMode: raw.retrievalMode } : {}),
     });
+  }
+
+  /** L0 主题目录概览（不接受任何路由参数）。 */
+  async listDirectory(): Promise<readonly MemoryDirectoryEntry[]> {
+    if (arguments.length !== 0) {
+      throw new WispError('INVALID_PARAMS', 'listDirectory 不接受参数');
+    }
+    const res = (await this.#port.call('listDirectory', {})) as {
+      directory?: readonly MemoryDirectoryEntry[];
+    };
+    const items = Array.isArray(res.directory) ? res.directory : [];
+    return Object.freeze(
+      items.map((d) =>
+        Object.freeze({
+          ...d,
+          sampleTitles: Object.freeze([...d.sampleTitles]),
+        }),
+      ),
+    );
+  }
+
+  /** L2 精确展开：按 ID 批量读取完整正文及可选来源对话/事件摘录。 */
+  async readDetails(input: MemoryReadDetailsInput): Promise<MemoryReadDetailsResult> {
+    if (arguments.length !== 1) {
+      throw new WispError('INVALID_PARAMS', 'readDetails 只接受 1 个参数');
+    }
+    assertPlainObject(input, 'readDetails 参数');
+    assertAllowedKeys(
+      input as unknown as Record<string, unknown>,
+      ['ids', 'includeSourceEvents'],
+      'readDetails',
+    );
+    if (!Array.isArray(input.ids) || input.ids.length === 0 || input.ids.length > 16) {
+      throw new WispError('INVALID_PARAMS', 'readDetails.ids 必须是 1–16 项非空数组');
+    }
+    const ids: string[] = [];
+    for (const id of input.ids) {
+      if (typeof id !== 'string' || id.trim() === '') {
+        throw new WispError('INVALID_PARAMS', 'readDetails.ids 含非法项');
+      }
+      ids.push(id.trim());
+    }
+    if (
+      input.includeSourceEvents !== undefined &&
+      typeof input.includeSourceEvents !== 'boolean'
+    ) {
+      throw new WispError('INVALID_PARAMS', 'readDetails.includeSourceEvents 必须是布尔值');
+    }
+    const res = (await this.#port.call('readDetails', {
+      ids,
+      ...(input.includeSourceEvents !== undefined
+        ? { includeSourceEvents: input.includeSourceEvents }
+        : {}),
+    })) as MemoryReadDetailsResult;
+    return Object.freeze({
+      items: Object.freeze(
+        (Array.isArray(res.items) ? res.items : []).map((it) => Object.freeze({ ...it })),
+      ),
+      missingIds: Object.freeze(Array.isArray(res.missingIds) ? [...res.missingIds] : []),
+    });
+  }
+
+  /** 写入/更新一条高层主题或周期摘要（并异步生成向量）。 */
+  async upsertDigest(input: {
+    readonly digestId: string;
+    readonly topic: string;
+    readonly title: string;
+    readonly summary: string;
+    readonly kind: MemoryDigestKind;
+    readonly itemCount?: number;
+    readonly sourceIds?: readonly string[];
+    readonly nowMs?: number;
+  }): Promise<MemoryDigest> {
+    if (arguments.length !== 1) {
+      throw new WispError('INVALID_PARAMS', 'upsertDigest 只接受 1 个参数');
+    }
+    assertPlainObject(input, 'upsertDigest 参数');
+    assertAllowedKeys(
+      input as unknown as Record<string, unknown>,
+      ['digestId', 'topic', 'title', 'summary', 'kind', 'itemCount', 'sourceIds', 'nowMs'],
+      'upsertDigest',
+    );
+    const nowMs =
+      typeof input.nowMs === 'number' && Number.isInteger(input.nowMs) && input.nowMs >= 0
+        ? input.nowMs
+        : Date.now();
+    const res = (await this.#port.call('upsertDigest', {
+      digestId: input.digestId,
+      topic: input.topic,
+      title: input.title,
+      summary: input.summary,
+      kind: input.kind,
+      nowMs,
+      ...(input.itemCount !== undefined ? { itemCount: input.itemCount } : {}),
+      ...(input.sourceIds !== undefined ? { sourceIds: [...input.sourceIds] } : {}),
+    })) as { digest: MemoryDigest };
+    this.#port.scheduleItemEmbedding(
+      'digest',
+      res.digest.digestId,
+      `${res.digest.topic} ${res.digest.title} ${res.digest.summary}`,
+    );
+    return Object.freeze({ ...res.digest });
+  }
+
+  /** 主动补齐当前实体尚未生成向量的记忆条目（同时等待在途异步向量落库）。 */
+  async syncEmbeddings(limit = 64): Promise<number> {
+    if (arguments.length > 1) {
+      throw new WispError('INVALID_PARAMS', 'syncEmbeddings 最多接受 1 个参数');
+    }
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new WispError('INVALID_PARAMS', 'syncEmbeddings.limit 必须是 1–200 的整数');
+    }
+    await this.#port.flushEmbeddings();
+    return await this.#port.backfillMissingEmbeddings(limit);
   }
 
   async search(input: { readonly query: string; readonly limit?: number }): Promise<readonly Fact[]> {

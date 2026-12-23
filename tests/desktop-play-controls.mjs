@@ -53,6 +53,7 @@ const PLAY_CHANNELS = [
   'wisp:play:presence-report',
   'wisp:play:presence-clear',
   'wisp:play:status',
+  'wisp:play:join',
   'wisp:play:leave',
   // Phase 2-A：我的游戏账号
   'wisp:play:profile-list',
@@ -102,6 +103,7 @@ await check('**没有** wisp:play:rpc / exec / invoke 这类通用通道', async
       'presence-clear',
       'presence-get',
       'presence-report',
+      'join',
       'leave',
       'status',
       // Phase 2-A：我的游戏账号（三条，同样是具体动作，无通用转发口）
@@ -118,7 +120,7 @@ await check('**没有** wisp:play:rpc / exec / invoke 这类通用通道', async
       'entity-config-list',
       'entity-config-set',
     ].sort(),
-    '定义的通道应恰好是这十三条',
+    '定义的通道应恰好是这十四条',
   );
 });
 
@@ -131,6 +133,7 @@ await check('preload 暴露单一 play 命名空间', async () => {
   assert.ok(preloadSrc.includes('reportPresence:'), '应有 reportPresence');
   assert.ok(preloadSrc.includes('clearPresence:'), '应有 clearPresence');
   assert.ok(preloadSrc.includes('status: (entityId)'), '应有 status');
+  assert.ok(preloadSrc.includes('join: (entityId'), '应有 join');
   assert.ok(preloadSrc.includes('leave: (entityId'), '应有 leave');
   assert.ok(preloadSrc.includes('notes: (entityId)'), '应有 notes');
   assert.ok(preloadSrc.includes('state: (entityId)'), '应有 state');
@@ -145,6 +148,7 @@ await check('play 命名空间的方法名都避开 U1 启发式正则', async (
     'reportPresence',
     'clearPresence',
     'status',
+    'join',
     'leave',
     'profileList',
     'profileSet',
@@ -183,6 +187,7 @@ await check('每条 play 通道都在主进程有处理器', async () => {
     'IPC.playPresenceReport',
     'IPC.playPresenceClear',
     'IPC.playStatus',
+    'IPC.playJoin',
     'IPC.playLeave',
     'IPC.playNotesList',
     'IPC.playStateGet',
@@ -364,12 +369,16 @@ await check('面板包含插件列表 / 位置表单 / 实体状态三块', asyn
   assert.ok(htmlSrc.includes('id="play-presence-clear"'), '应有清除按钮');
   assert.ok(htmlSrc.includes('id="play-entity"'), '应有实体选择');
   assert.ok(htmlSrc.includes('id="play-status"'), '应有状态列表');
+  assert.ok(htmlSrc.includes('id="play-join"'), '应有进入按钮');
   assert.ok(htmlSrc.includes('id="play-leave"'), '应有退出按钮');
+  assert.ok(htmlSrc.includes('id="insp-play-join"'), '检视器应有进入按钮');
+  assert.ok(htmlSrc.includes('id="insp-play-leave"'), '检视器应有退出按钮');
 });
 
 await check('渲染端只调固定方法，没有动态方法名', async () => {
   assert.ok(appSrc.includes('window.wisp.play.plugins()'), '应有 plugins 调用');
   assert.ok(appSrc.includes('window.wisp.play.reportPresence('), '应有 reportPresence 调用');
+  assert.ok(appSrc.includes('window.wisp.play.join('), '应有 join 调用');
   assert.ok(appSrc.includes('window.wisp.play.leave('), '应有 leave 调用');
   // 不允许 `window.wisp.play[name]` 这种动态派发
   assert.ok(!/window\.wisp\.play\[/.test(appSrc), '不应动态取 play 方法');

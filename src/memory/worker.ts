@@ -37,6 +37,10 @@ import {
   extractSearchTokens,
   tokenizeForIndex,
 } from './tokenizer.js';
+import {
+  decodeFloat32Vector,
+  dotProductNormalized,
+} from './embedder.js';
 
 interface SqliteModule {
   DatabaseSync: new (path: string) => DatabaseSyncLike;
@@ -57,14 +61,168 @@ interface SqliteDatabase {
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 interface DatabaseSyncLike extends SqliteDatabase {}
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 export const MAX_EPISODES = 500;
 export const MAX_FACTS = 500;
 export const MAX_PROFILE_KV = 64;
+export const MAX_MEMORY_DIGESTS = 128;
 export const MAX_REFLECTION_EXPERIMENTS = 128;
 export const MAX_REFLECTION_TRIALS = DEFAULT_MAX_LIVE_TRIALS;
 export const MAX_REFLECTION_INSIGHTS = 64;
 export const DEFAULT_RECENT_EPISODE_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_FACT_TOPIC = 'general';
+export const DEFAULT_EPISODE_TOPIC = 'story';
+export const MIN_VECTOR_SIMILARITY = 0.44;
+export const RRF_K = 60;
+
+const DIGEST_KINDS: ReadonlySet<string> = new Set(['archive', 'topic', 'period']);
+const EMBEDDING_ITEM_KINDS: ReadonlySet<string> = new Set(['fact', 'episode', 'digest']);
+const MEMORY_CTRL_AND_BIDI_RE =
+  /[\r\n\u0085\u2028\u2029\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const MEMORY_TOPIC_SEGMENT_RE = /^[a-z0-9_.\u3400-\u9fff-]+$/;
+const MAX_TOPIC_CHARS = 64;
+const MAX_TITLE_CHARS = 28;
+const MAX_TAGS_PER_ITEM = 8;
+const MAX_TAG_CHARS = 24;
+const MAX_DIGEST_SUMMARY_CHARS = 600;
+
+function clipCodePoints(text: string, maxChars: number): string {
+  const chars = [...text];
+  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join('');
+}
+
+function sanitizeSingleLine(raw: string): string {
+  return raw.replace(MEMORY_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeTopic(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = sanitizeSingleLine(raw)
+    .toLowerCase()
+    .replace(/\\+/g, '/')
+    .replace(/\s+/g, '_')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (cleaned === '' || [...cleaned].length > MAX_TOPIC_CHARS) return fallback;
+  const segments = cleaned.split('/');
+  if (segments.length === 0 || segments.length > 4) return fallback;
+  for (const seg of segments) {
+    if (seg === '' || seg === '.' || seg === '..' || !MEMORY_TOPIC_SEGMENT_RE.test(seg)) {
+      return fallback;
+    }
+  }
+  return segments.join('/');
+}
+
+function normalizeTopicPrefix(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new MemoryError('INVALID_PARAMS', 'topicPrefix 必须是字符串');
+  }
+  const trimmed = sanitizeSingleLine(raw)
+    .toLowerCase()
+    .replace(/\\+/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  if (trimmed === '') return null;
+  if ([...trimmed].length > MAX_TOPIC_CHARS) {
+    throw new MemoryError('INVALID_PARAMS', 'topicPrefix 超过长度上限');
+  }
+  const segments = trimmed.split('/');
+  for (const seg of segments) {
+    if (seg === '' || seg === '.' || seg === '..' || !MEMORY_TOPIC_SEGMENT_RE.test(seg)) {
+      throw new MemoryError('INVALID_PARAMS', `topicPrefix 格式非法：${trimmed}`);
+    }
+  }
+  return segments.join('/');
+}
+
+function matchesTopicPrefix(topic: string, prefix: string | null): boolean {
+  if (prefix === null) return true;
+  return topic === prefix || topic.startsWith(`${prefix}/`);
+}
+
+function deriveMemoryTitle(body: string, explicitTitle?: unknown): string {
+  if (typeof explicitTitle === 'string') {
+    const cleaned = sanitizeSingleLine(explicitTitle);
+    if (cleaned !== '') {
+      return clipCodePoints(cleaned, MAX_TITLE_CHARS);
+    }
+  }
+  const single = sanitizeSingleLine(body);
+  if (single === '') return '';
+  const firstClause = single.split(/[。！？；!?\n]/)[0]?.trim() || single;
+  const chars = [...firstClause];
+  if (chars.length <= MAX_TITLE_CHARS) return firstClause;
+  return `${chars.slice(0, MAX_TITLE_CHARS - 1).join('').trimEnd()}…`;
+}
+
+function normalizeTags(raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new MemoryError('INVALID_PARAMS', 'tags 必须是字符串数组');
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new MemoryError('INVALID_PARAMS', 'tags 项必须是字符串');
+    }
+    const cleaned = clipCodePoints(sanitizeSingleLine(item), MAX_TAG_CHARS);
+    if (cleaned === '') continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= MAX_TAGS_PER_ITEM) break;
+  }
+  return out;
+}
+
+function parseTagsJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim() !== '') out.push(item.trim());
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function buildFactFtsText(
+  content: string,
+  topic: string,
+  title: string,
+  tags: readonly string[],
+): string {
+  const parts: string[] = [content];
+  if (topic !== '' && topic !== DEFAULT_FACT_TOPIC) parts.push(topic.replace(/\//g, ' '));
+  const titleCore = title.replace(/…$/, '').trim();
+  if (titleCore !== '' && !content.includes(titleCore)) parts.push(titleCore);
+  if (tags.length > 0) parts.push(tags.join(' '));
+  return parts.join(' ');
+}
+
+function buildEpisodeFtsText(
+  summary: string,
+  emotionTag: string | null,
+  topic: string,
+  title: string,
+  tags: readonly string[],
+): string {
+  const parts: string[] = [summary];
+  if (emotionTag !== null && emotionTag !== '') parts.push(emotionTag);
+  if (topic !== '' && topic !== DEFAULT_EPISODE_TOPIC) parts.push(topic.replace(/\//g, ' '));
+  const titleCore = title.replace(/…$/, '').trim();
+  if (titleCore !== '' && !summary.includes(titleCore)) parts.push(titleCore);
+  if (tags.length > 0) parts.push(tags.join(' '));
+  return parts.join(' ');
+}
 
 const REFLECTION_EXP_STATUSES: ReadonlySet<string> = new Set([
   'baseline',
@@ -123,6 +281,8 @@ interface OwnerConnection {
   readonly hasEvent: SqliteStatement;
   readonly insertFts: SqliteStatement | null;
   readonly deleteFts: SqliteStatement | null;
+  readonly deleteEmbedding: SqliteStatement;
+  readonly upsertEmbedding: SqliteStatement;
   readonly port: MessagePort;
   readonly ownerId: string;
   readonly dbPath: string;
@@ -314,6 +474,8 @@ async function handleManagement(msg: unknown): Promise<void> {
         'facts',
         'episodes',
         'profile_kv',
+        'memory_digests',
+        'memory_embeddings',
         'reflection_experiments',
         'reflection_trials',
         'reflection_experiment_refs',
@@ -342,6 +504,7 @@ async function handleManagement(msg: unknown): Promise<void> {
           ownerInDb: String(ownerRow?.owner_id ?? ''),
           fts5Enabled: conn.fts5Enabled,
           ftsCount,
+          embeddingsCount: counts['memory_embeddings'] ?? 0,
           counts,
         },
         port,
@@ -471,14 +634,15 @@ function openOwner(ownerId: string, dbPath: string, port: MessagePort): void {
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       ),
       insertFact: db.prepare(
-        `INSERT INTO facts (fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id)
-         VALUES (?, ?, ?, ?, ?, 'valid', ?, ?)`,
+        `INSERT INTO facts (fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id, topic, title, tags_json)
+         VALUES (?, ?, ?, ?, ?, 'valid', ?, ?, ?, ?, ?)`,
       ),
       insertEpisode: db.prepare(
         `INSERT OR IGNORE INTO episodes (
            episode_id, summary, game_id, world_label, session_id,
-           source_event_ids_json, salience_count, emotion_tag, created_at_ms, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')`,
+           source_event_ids_json, salience_count, emotion_tag, created_at_ms, status,
+           topic, title, tags_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid', ?, ?, ?)`,
       ),
       upsertProfile: db.prepare(
         `INSERT INTO profile_kv (
@@ -510,7 +674,7 @@ function openOwner(ownerId: string, dbPath: string, port: MessagePort): void {
       ),
       selectRecentByKinds: new Map<string, SqliteStatement>(),
       searchFacts: db.prepare(
-        `SELECT fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id
+        `SELECT fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id, topic, title, tags_json
          FROM facts WHERE status = 'valid' AND content LIKE ? ESCAPE '\\'
          ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`,
       ),
@@ -533,13 +697,13 @@ function openOwner(ownerId: string, dbPath: string, port: MessagePort): void {
       // 上限由调用方传 `limit`，SQL 里再 `LIMIT ?` 兜一层 ——
       // 记忆表可能有 500 条 episodes，一次全发给渲染进程是没必要的。
       listFacts: db.prepare(
-        `SELECT fact_id, content, source_event_id, created_at_ms, trust_kind, game_id
+        `SELECT fact_id, content, source_event_id, created_at_ms, trust_kind, game_id, topic, title, tags_json
          FROM facts WHERE status = 'valid'
          ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`,
       ),
       listEpisodes: db.prepare(
         `SELECT episode_id, summary, game_id, world_label, session_id,
-                salience_count, emotion_tag, created_at_ms
+                salience_count, emotion_tag, created_at_ms, topic, title, tags_json
          FROM episodes WHERE status = 'valid'
          ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`,
       ),
@@ -558,6 +722,18 @@ function openOwner(ownerId: string, dbPath: string, port: MessagePort): void {
       deleteFts: fts5Enabled
         ? db.prepare('DELETE FROM memory_fts WHERE item_kind = ? AND item_id = ?')
         : null,
+      deleteEmbedding: db.prepare(
+        'DELETE FROM memory_embeddings WHERE item_kind = ? AND item_id = ?',
+      ),
+      upsertEmbedding: db.prepare(
+        `INSERT INTO memory_embeddings (item_kind, item_id, model_id, dims, vector, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(item_kind, item_id) DO UPDATE SET
+           model_id = excluded.model_id,
+           dims = excluded.dims,
+           vector = excluded.vector,
+           updated_at_ms = excluded.updated_at_ms`,
+      ),
     };
   } catch (err: unknown) {
     try {
@@ -589,10 +765,14 @@ const V2_EPISODES_AND_PROFILE_DDL = `
     salience_count INTEGER NOT NULL DEFAULT 0 CHECK (salience_count >= 0),
     emotion_tag TEXT,
     created_at_ms INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'retracted'))
+    status TEXT NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'retracted')),
+    topic TEXT NOT NULL DEFAULT 'story',
+    title TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]'
   );
   CREATE INDEX IF NOT EXISTS idx_episodes_created ON episodes(created_at_ms DESC);
   CREATE INDEX IF NOT EXISTS idx_episodes_session ON episodes(session_id);
+  CREATE INDEX IF NOT EXISTS idx_episodes_topic ON episodes(topic, created_at_ms DESC);
 
   CREATE TABLE IF NOT EXISTS profile_kv (
     profile_key TEXT PRIMARY KEY,
@@ -683,6 +863,86 @@ const V4_REFLECTION_REFS_DDL = `
     ON reflection_experiment_refs(domain, slot, updated_at_ms DESC);
 `;
 
+const V5_MULTILEVEL_AND_VECTOR_DDL = `
+  CREATE TABLE IF NOT EXISTS memory_digests (
+    digest_id TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('archive', 'topic', 'period')),
+    item_count INTEGER NOT NULL DEFAULT 1 CHECK (item_count >= 1),
+    source_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'retracted'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_digests_topic
+    ON memory_digests(topic, updated_at_ms DESC);
+
+  CREATE TABLE IF NOT EXISTS memory_embeddings (
+    item_kind TEXT NOT NULL CHECK (item_kind IN ('fact', 'episode', 'digest')),
+    item_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    dims INTEGER NOT NULL CHECK (dims > 0),
+    vector BLOB NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (item_kind, item_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model
+    ON memory_embeddings(model_id, item_kind);
+`;
+
+/** 幂等补齐 Schema v5 列、索引与多级摘要/向量表（在外部事务内调用）。 */
+function applyV5SchemaUpgrade(db: SqliteDatabase): void {
+  const factCols = db.prepare('PRAGMA table_info(facts)').all() as Array<{ name?: unknown }>;
+  if (!factCols.some((c) => c.name === 'topic')) {
+    db.exec(`ALTER TABLE facts ADD COLUMN topic TEXT NOT NULL DEFAULT '${DEFAULT_FACT_TOPIC}'`);
+  }
+  if (!factCols.some((c) => c.name === 'title')) {
+    db.exec("ALTER TABLE facts ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+  }
+  if (!factCols.some((c) => c.name === 'tags_json')) {
+    db.exec("ALTER TABLE facts ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_facts_topic ON facts(topic, created_at_ms DESC)');
+
+  const epCols = db.prepare('PRAGMA table_info(episodes)').all() as Array<{ name?: unknown }>;
+  if (!epCols.some((c) => c.name === 'topic')) {
+    db.exec(`ALTER TABLE episodes ADD COLUMN topic TEXT NOT NULL DEFAULT '${DEFAULT_EPISODE_TOPIC}'`);
+  }
+  if (!epCols.some((c) => c.name === 'title')) {
+    db.exec("ALTER TABLE episodes ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+  }
+  if (!epCols.some((c) => c.name === 'tags_json')) {
+    db.exec("ALTER TABLE episodes ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_episodes_topic ON episodes(topic, created_at_ms DESC)');
+
+  // 为存量空白 title 回填紧凑标题，保证 L1 目录即刻可读
+  const untitledFacts = db
+    .prepare("SELECT fact_id, content FROM facts WHERE title = ''")
+    .all() as Array<{ fact_id?: unknown; content?: unknown }>;
+  if (untitledFacts.length > 0) {
+    const updFact = db.prepare('UPDATE facts SET title = ? WHERE fact_id = ?');
+    for (const row of untitledFacts) {
+      const id = String(row.fact_id ?? '');
+      if (id !== '') updFact.run(deriveMemoryTitle(String(row.content ?? '')), id);
+    }
+  }
+  const untitledEps = db
+    .prepare("SELECT episode_id, summary FROM episodes WHERE title = ''")
+    .all() as Array<{ episode_id?: unknown; summary?: unknown }>;
+  if (untitledEps.length > 0) {
+    const updEp = db.prepare('UPDATE episodes SET title = ? WHERE episode_id = ?');
+    for (const row of untitledEps) {
+      const id = String(row.episode_id ?? '');
+      if (id !== '') updEp.run(deriveMemoryTitle(String(row.summary ?? '')), id);
+    }
+  }
+
+  db.exec(V5_MULTILEVEL_AND_VECTOR_DDL);
+}
+
 function mapReflectionExperimentRefRow(r: Record<string, unknown>): ReflectionExperimentReference {
   const outcomeCounts = safeJsonParseObject(r['outcome_counts_json']) as unknown as Readonly<
     Record<ReflectionTrialOutcome, number>
@@ -766,19 +1026,47 @@ function backfillReflectionExperimentRefs(db: SqliteDatabase): void {
 function collectExpectedFtsEntries(db: SqliteDatabase): Map<string, string> {
   const expected = new Map<string, string>();
   const validFacts = db
-    .prepare("SELECT fact_id, content FROM facts WHERE status = 'valid'")
-    .all() as Array<{ fact_id?: unknown; content?: unknown }>;
+    .prepare("SELECT fact_id, content, topic, title, tags_json FROM facts WHERE status = 'valid'")
+    .all() as Array<{
+      fact_id?: unknown;
+      content?: unknown;
+      topic?: unknown;
+      title?: unknown;
+      tags_json?: unknown;
+    }>;
   for (const row of validFacts) {
     const id = String(row.fact_id ?? '');
-    const tokens = tokenizeForIndex(String(row.content ?? ''));
+    const tokens = tokenizeForIndex(
+      buildFactFtsText(
+        String(row.content ?? ''),
+        String(row.topic ?? DEFAULT_FACT_TOPIC),
+        String(row.title ?? ''),
+        parseTagsJson(row.tags_json),
+      ),
+    );
     if (id !== '' && tokens !== '') expected.set(`fact:${id}`, tokens);
   }
   const validEps = db
-    .prepare("SELECT episode_id, summary, emotion_tag FROM episodes WHERE status = 'valid'")
-    .all() as Array<{ episode_id?: unknown; summary?: unknown; emotion_tag?: unknown }>;
+    .prepare(
+      "SELECT episode_id, summary, emotion_tag, topic, title, tags_json FROM episodes WHERE status = 'valid'",
+    )
+    .all() as Array<{
+      episode_id?: unknown;
+      summary?: unknown;
+      emotion_tag?: unknown;
+      topic?: unknown;
+      title?: unknown;
+      tags_json?: unknown;
+    }>;
   for (const row of validEps) {
     const id = String(row.episode_id ?? '');
-    const text = `${String(row.summary ?? '')} ${typeof row.emotion_tag === 'string' ? row.emotion_tag : ''}`;
+    const text = buildEpisodeFtsText(
+      String(row.summary ?? ''),
+      typeof row.emotion_tag === 'string' ? row.emotion_tag : null,
+      String(row.topic ?? DEFAULT_EPISODE_TOPIC),
+      String(row.title ?? ''),
+      parseTagsJson(row.tags_json),
+    );
     const tokens = tokenizeForIndex(text);
     if (id !== '' && tokens !== '') expected.set(`episode:${id}`, tokens);
   }
@@ -866,15 +1154,21 @@ function ensureSchema(db: SqliteDatabase, ownerId: string): boolean {
           created_at_ms INTEGER NOT NULL,
           status TEXT NOT NULL CHECK (status IN ('valid','corrected','retracted')),
           trust_kind TEXT NOT NULL CHECK (trust_kind IN ('user_statement','self_observation','peer_statement')),
-          game_id TEXT
+          game_id TEXT,
+          topic TEXT NOT NULL DEFAULT 'general',
+          title TEXT NOT NULL DEFAULT '',
+          tags_json TEXT NOT NULL DEFAULT '[]'
         );
         CREATE INDEX idx_turns_created ON turns(created_at_ms);
         CREATE INDEX idx_turns_kind_created ON turns(turn_kind, created_at_ms);
         CREATE INDEX idx_facts_created ON facts(created_at_ms);
+        CREATE INDEX idx_facts_topic ON facts(topic, created_at_ms DESC);
         ${V2_EPISODES_AND_PROFILE_DDL}
         ${V3_REFLECTION_DDL}
         ${V4_REFLECTION_REFS_DDL}
+        ${V5_MULTILEVEL_AND_VECTOR_DDL}
       `);
+      applyV5SchemaUpgrade(db);
       if (fts5Available) {
         db.exec(MEMORY_FTS_DDL);
       }
@@ -891,8 +1185,14 @@ function ensureSchema(db: SqliteDatabase, ownerId: string): boolean {
     return fts5Available && hasFtsTable(db);
   }
 
-  // 非空库 user_version 必须是 1 / 2 / 3 / 4；0 或 >4 一律 fail-closed 拒载
-  if (userVersion !== 1 && userVersion !== 2 && userVersion !== 3 && userVersion !== SCHEMA_VERSION) {
+  // 非空库 user_version 必须是 1..SCHEMA_VERSION；0 或 >SCHEMA_VERSION 一律 fail-closed 拒载
+  if (
+    userVersion !== 1 &&
+    userVersion !== 2 &&
+    userVersion !== 3 &&
+    userVersion !== 4 &&
+    userVersion !== SCHEMA_VERSION
+  ) {
     throw new MemoryError(
       'DB_SCHEMA_UNSUPPORTED',
       `memory.db user_version=${userVersion}，当前仅支持 1–${SCHEMA_VERSION}`,
@@ -942,6 +1242,7 @@ function ensureSchema(db: SqliteDatabase, ownerId: string): boolean {
       db.exec(V2_EPISODES_AND_PROFILE_DDL);
       db.exec(V3_REFLECTION_DDL);
       db.exec(V4_REFLECTION_REFS_DDL);
+      applyV5SchemaUpgrade(db);
       if (fts5Available) {
         db.exec(MEMORY_FTS_DDL);
         db.exec('DELETE FROM memory_fts');
@@ -958,11 +1259,12 @@ function ensureSchema(db: SqliteDatabase, ownerId: string): boolean {
   }
 
   if (userVersion === 2) {
-    // 事务原地迁移 v2 → v4：新增反思策略/战报/对照参考/心得四表
+    // 事务原地迁移 v2 → v5
     db.exec('BEGIN');
     try {
       db.exec(V3_REFLECTION_DDL);
       db.exec(V4_REFLECTION_REFS_DDL);
+      applyV5SchemaUpgrade(db);
       db.prepare('UPDATE owner_meta SET schema_version = ? WHERE id = 1').run(SCHEMA_VERSION);
       db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       db.exec('COMMIT');
@@ -973,11 +1275,26 @@ function ensureSchema(db: SqliteDatabase, ownerId: string): boolean {
   }
 
   if (userVersion === 3) {
-    // 事务原地迁移 v3 → v4：新增层 2 特定策略对照参考表，并从既有 trial 回填对照汇总
+    // 事务原地迁移 v3 → v5
     db.exec('BEGIN');
     try {
       db.exec(V4_REFLECTION_REFS_DDL);
       backfillReflectionExperimentRefs(db);
+      applyV5SchemaUpgrade(db);
+      db.prepare('UPDATE owner_meta SET schema_version = ? WHERE id = 1').run(SCHEMA_VERSION);
+      db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+      db.exec('COMMIT');
+    } catch (err: unknown) {
+      safeRollback(db);
+      throw err;
+    }
+  }
+
+  if (userVersion === 4) {
+    // 事务原地迁移 v4 → v5：补齐 topic/title/tags_json 与 memory_digests / memory_embeddings
+    db.exec('BEGIN');
+    try {
+      applyV5SchemaUpgrade(db);
       db.prepare('UPDATE owner_meta SET schema_version = ? WHERE id = 1').run(SCHEMA_VERSION);
       db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       db.exec('COMMIT');
@@ -1094,6 +1411,122 @@ class MemoryError extends Error {
   }
 }
 
+function evictOverflowDigests(conn: OwnerConnection): void {
+  const row = conn.db.prepare('SELECT COUNT(*) AS n FROM memory_digests').get() as
+    | { n?: unknown }
+    | undefined;
+  const excess = Number(row?.n ?? 0) - MAX_MEMORY_DIGESTS;
+  if (excess <= 0) return;
+  const victims = conn.db
+    .prepare('SELECT digest_id FROM memory_digests ORDER BY updated_at_ms ASC, rowid ASC LIMIT ?')
+    .all(excess) as Array<{ digest_id?: unknown }>;
+  const del = conn.db.prepare('DELETE FROM memory_digests WHERE digest_id = ?');
+  for (const v of victims) {
+    const id = String(v.digest_id ?? '');
+    if (id === '') continue;
+    del.run(id);
+    conn.deleteEmbedding.run('digest', id);
+  }
+}
+
+/**
+ * 超限淘汰前把有效旧记录自动滚动压缩进按主题归档的 `memory_digests`，防止满 500 条后彻底遗忘。
+ */
+function archiveEvictedIntoDigest(
+  conn: OwnerConnection,
+  sourceKind: 'fact' | 'episode',
+  item: {
+    readonly id: string;
+    readonly topic: string;
+    readonly title: string;
+    readonly text: string;
+    readonly createdAtMs: number;
+  },
+): void {
+  const snippet = clipCodePoints(sanitizeSingleLine(item.title || item.text), 48);
+  if (snippet === '') return;
+  const topic = normalizeTopic(
+    item.topic,
+    sourceKind === 'fact' ? DEFAULT_FACT_TOPIC : DEFAULT_EPISODE_TOPIC,
+  );
+  const digestId = `archive:${sourceKind}:${topic}`;
+  const existing = conn.db
+    .prepare(
+      'SELECT summary, item_count, source_ids_json, created_at_ms FROM memory_digests WHERE digest_id = ?',
+    )
+    .get(digestId) as
+    | {
+        summary?: unknown;
+        item_count?: unknown;
+        source_ids_json?: unknown;
+        created_at_ms?: unknown;
+      }
+    | undefined;
+
+  let nextSummary: string;
+  let nextCount: number;
+  let sourceIds: string[] = [];
+  let createdAtMs = item.createdAtMs;
+
+  if (existing !== undefined) {
+    const prevSummary = String(existing.summary ?? '');
+    const parts = prevSummary
+      .split('；')
+      .map((s) => s.trim())
+      .filter((s) => s !== '' && s !== snippet);
+    parts.push(snippet);
+    while (parts.length > 1 && [...parts.join('；')].length > MAX_DIGEST_SUMMARY_CHARS) {
+      parts.shift();
+    }
+    nextSummary = clipCodePoints(parts.join('；'), MAX_DIGEST_SUMMARY_CHARS);
+    nextCount = Number(existing.item_count ?? 1) + 1;
+    createdAtMs = Number(existing.created_at_ms ?? item.createdAtMs);
+    try {
+      const parsed = JSON.parse(String(existing.source_ids_json ?? '[]'));
+      if (Array.isArray(parsed)) {
+        sourceIds = parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      sourceIds = [];
+    }
+  } else {
+    nextSummary = snippet;
+    nextCount = 1;
+  }
+  if (!sourceIds.includes(item.id)) {
+    sourceIds.push(item.id);
+    if (sourceIds.length > 24) sourceIds = sourceIds.slice(-24);
+  }
+  const title = `${topic} 历史归档（${sourceKind === 'fact' ? '事实' : '经历'}）`;
+  const nowMs = Math.max(Date.now(), item.createdAtMs);
+  conn.db
+    .prepare(
+      `INSERT INTO memory_digests (
+         digest_id, topic, title, summary, kind, item_count, source_ids_json, created_at_ms, updated_at_ms, status
+       ) VALUES (?, ?, ?, ?, 'archive', ?, ?, ?, ?, 'valid')
+       ON CONFLICT(digest_id) DO UPDATE SET
+         title = excluded.title,
+         summary = excluded.summary,
+         item_count = excluded.item_count,
+         source_ids_json = excluded.source_ids_json,
+         updated_at_ms = excluded.updated_at_ms,
+         status = 'valid'`,
+    )
+    .run(
+      digestId,
+      topic,
+      clipCodePoints(title, MAX_TITLE_CHARS),
+      nextSummary,
+      nextCount,
+      JSON.stringify(sourceIds),
+      createdAtMs,
+      nowMs,
+    );
+  // 归档正文已更新，清除旧向量以待后台重新生成
+  conn.deleteEmbedding.run('digest', digestId);
+  evictOverflowDigests(conn);
+}
+
 function evictOverflowFacts(conn: OwnerConnection): void {
   const row = conn.db.prepare('SELECT COUNT(*) AS n FROM facts').get() as
     | { n?: unknown }
@@ -1101,14 +1534,33 @@ function evictOverflowFacts(conn: OwnerConnection): void {
   const excess = Number(row?.n ?? 0) - MAX_FACTS;
   if (excess <= 0) return;
   const victims = conn.db
-    .prepare('SELECT fact_id FROM facts ORDER BY created_at_ms ASC, rowid ASC LIMIT ?')
-    .all(excess) as Array<{ fact_id?: unknown }>;
+    .prepare(
+      'SELECT fact_id, content, topic, title, created_at_ms, status FROM facts ORDER BY created_at_ms ASC, rowid ASC LIMIT ?',
+    )
+    .all(excess) as Array<{
+      fact_id?: unknown;
+      content?: unknown;
+      topic?: unknown;
+      title?: unknown;
+      created_at_ms?: unknown;
+      status?: unknown;
+    }>;
   const delFact = conn.db.prepare('DELETE FROM facts WHERE fact_id = ?');
   for (const v of victims) {
     const id = String(v.fact_id ?? '');
     if (id === '') continue;
+    if (String(v.status ?? '') === 'valid') {
+      archiveEvictedIntoDigest(conn, 'fact', {
+        id,
+        topic: String(v.topic ?? DEFAULT_FACT_TOPIC),
+        title: String(v.title ?? ''),
+        text: String(v.content ?? ''),
+        createdAtMs: Number(v.created_at_ms ?? Date.now()),
+      });
+    }
     delFact.run(id);
     conn.deleteFts?.run('fact', id);
+    conn.deleteEmbedding.run('fact', id);
   }
 }
 
@@ -1119,14 +1571,33 @@ function evictOverflowEpisodes(conn: OwnerConnection): void {
   const excess = Number(row?.n ?? 0) - MAX_EPISODES;
   if (excess <= 0) return;
   const victims = conn.db
-    .prepare('SELECT episode_id FROM episodes ORDER BY created_at_ms ASC, rowid ASC LIMIT ?')
-    .all(excess) as Array<{ episode_id?: unknown }>;
+    .prepare(
+      'SELECT episode_id, summary, topic, title, created_at_ms, status FROM episodes ORDER BY created_at_ms ASC, rowid ASC LIMIT ?',
+    )
+    .all(excess) as Array<{
+      episode_id?: unknown;
+      summary?: unknown;
+      topic?: unknown;
+      title?: unknown;
+      created_at_ms?: unknown;
+      status?: unknown;
+    }>;
   const delEp = conn.db.prepare('DELETE FROM episodes WHERE episode_id = ?');
   for (const v of victims) {
     const id = String(v.episode_id ?? '');
     if (id === '') continue;
+    if (String(v.status ?? '') === 'valid') {
+      archiveEvictedIntoDigest(conn, 'episode', {
+        id,
+        topic: String(v.topic ?? DEFAULT_EPISODE_TOPIC),
+        title: String(v.title ?? ''),
+        text: String(v.summary ?? ''),
+        createdAtMs: Number(v.created_at_ms ?? Date.now()),
+      });
+    }
     delEp.run(id);
     conn.deleteFts?.run('episode', id);
+    conn.deleteEmbedding.run('episode', id);
   }
 }
 
@@ -1304,6 +1775,269 @@ function normalizeSituationForKey(situation: string): string {
   return situation.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
+interface MemoryDirectoryEntry {
+  readonly topic: string;
+  readonly count: number;
+  readonly factCount: number;
+  readonly episodeCount: number;
+  readonly digestCount: number;
+  readonly latestAtMs: number;
+  readonly sampleTitles: readonly string[];
+}
+
+function directoryBucketOf(topic: string, collapseTopLevel: boolean): string {
+  if (!collapseTopLevel) return topic;
+  const slashIdx = topic.indexOf('/');
+  return slashIdx > 0 ? topic.slice(0, slashIdx) : topic;
+}
+
+/** 构造 L0 记忆主题目录概览（超过 8 个子主题时自动折叠到顶层主题，防止目录本身膨胀）。 */
+function computeMemoryDirectory(conn: OwnerConnection): MemoryDirectoryEntry[] {
+  interface RawDirItem {
+    readonly kind: 'fact' | 'episode' | 'digest';
+    readonly topic: string;
+    readonly title: string;
+    readonly ts: number;
+  }
+  const items: RawDirItem[] = [];
+  const factRows = conn.db
+    .prepare(
+      "SELECT topic, title, content, created_at_ms FROM facts WHERE status = 'valid' ORDER BY created_at_ms DESC, rowid DESC",
+    )
+    .all() as Array<{ topic?: unknown; title?: unknown; content?: unknown; created_at_ms?: unknown }>;
+  for (const r of factRows) {
+    items.push({
+      kind: 'fact',
+      topic: String(r.topic ?? DEFAULT_FACT_TOPIC),
+      title: String(r.title ?? '') || deriveMemoryTitle(String(r.content ?? '')),
+      ts: Number(r.created_at_ms ?? 0),
+    });
+  }
+  const epRows = conn.db
+    .prepare(
+      "SELECT topic, title, summary, created_at_ms FROM episodes WHERE status = 'valid' ORDER BY created_at_ms DESC, rowid DESC",
+    )
+    .all() as Array<{ topic?: unknown; title?: unknown; summary?: unknown; created_at_ms?: unknown }>;
+  for (const r of epRows) {
+    items.push({
+      kind: 'episode',
+      topic: String(r.topic ?? DEFAULT_EPISODE_TOPIC),
+      title: String(r.title ?? '') || deriveMemoryTitle(String(r.summary ?? '')),
+      ts: Number(r.created_at_ms ?? 0),
+    });
+  }
+  const digestRows = conn.db
+    .prepare(
+      "SELECT topic, title, updated_at_ms FROM memory_digests WHERE status = 'valid' ORDER BY updated_at_ms DESC, rowid DESC",
+    )
+    .all() as Array<{ topic?: unknown; title?: unknown; updated_at_ms?: unknown }>;
+  for (const r of digestRows) {
+    items.push({
+      kind: 'digest',
+      topic: String(r.topic ?? DEFAULT_FACT_TOPIC),
+      title: String(r.title ?? ''),
+      ts: Number(r.updated_at_ms ?? 0),
+    });
+  }
+  if (items.length === 0) return [];
+
+  const distinctTopics = new Set(items.map((x) => x.topic));
+  const collapse = distinctTopics.size > 8;
+
+  const grouped = new Map<
+    string,
+    {
+      factCount: number;
+      episodeCount: number;
+      digestCount: number;
+      latestAtMs: number;
+      sampleTitles: string[];
+    }
+  >();
+
+  for (const it of items) {
+    const bucket = directoryBucketOf(it.topic, collapse);
+    let agg = grouped.get(bucket);
+    if (agg === undefined) {
+      agg = {
+        factCount: 0,
+        episodeCount: 0,
+        digestCount: 0,
+        latestAtMs: 0,
+        sampleTitles: [],
+      };
+      grouped.set(bucket, agg);
+    }
+    if (it.kind === 'fact') agg.factCount += 1;
+    else if (it.kind === 'episode') agg.episodeCount += 1;
+    else agg.digestCount += 1;
+    if (it.ts > agg.latestAtMs) agg.latestAtMs = it.ts;
+    if (it.title !== '' && agg.sampleTitles.length < 3 && !agg.sampleTitles.includes(it.title)) {
+      agg.sampleTitles.push(it.title);
+    }
+  }
+
+  return [...grouped.entries()]
+    .map(([topic, agg]) => ({
+      topic,
+      count: agg.factCount + agg.episodeCount + agg.digestCount,
+      factCount: agg.factCount,
+      episodeCount: agg.episodeCount,
+      digestCount: agg.digestCount,
+      latestAtMs: agg.latestAtMs,
+      sampleTitles: agg.sampleTitles,
+    }))
+    .sort((a, b) => b.count - a.count || b.latestAtMs - a.latestAtMs || (a.topic < b.topic ? -1 : 1));
+}
+
+function mapDigestRow(r: Record<string, unknown>) {
+  return {
+    digestId: String(r['digest_id']),
+    topic: String(r['topic']),
+    title: String(r['title']),
+    summary: String(r['summary']),
+    kind: String(r['kind']),
+    itemCount: Number(r['item_count'] ?? 1),
+    createdAtMs: Number(r['created_at_ms'] ?? 0),
+    updatedAtMs: Number(r['updated_at_ms'] ?? 0),
+    status: String(r['status'] ?? 'valid'),
+  };
+}
+
+/** 读取与给定 eventIds 关联的原始对话或事件摘录（供 L2 精确展开溯源）。 */
+function loadSourceEventExcerpts(
+  conn: OwnerConnection,
+  eventIds: readonly string[],
+): Array<{
+  readonly eventId: string;
+  readonly sourceKind: string;
+  readonly createdAtMs: number;
+  readonly excerpt: string;
+}> {
+  if (eventIds.length === 0) return [];
+  const out: Array<{
+    readonly eventId: string;
+    readonly sourceKind: string;
+    readonly createdAtMs: number;
+    readonly excerpt: string;
+  }> = [];
+  const selectTurn = conn.db.prepare(
+    'SELECT role, content, created_at_ms FROM turns WHERE event_id = ? ORDER BY created_at_ms ASC, rowid ASC LIMIT 2',
+  );
+  const selectEvent = conn.db.prepare(
+    'SELECT source_kind, payload_json, created_at_ms FROM events WHERE event_id = ? LIMIT 1',
+  );
+  for (const evId of eventIds.slice(0, 3)) {
+    const evRow = selectEvent.get(evId) as
+      | { source_kind?: unknown; payload_json?: unknown; created_at_ms?: unknown }
+      | undefined;
+    if (evRow === undefined) continue;
+    const turnRows = selectTurn.all(evId) as Array<{
+      role?: unknown;
+      content?: unknown;
+      created_at_ms?: unknown;
+    }>;
+    let excerpt = '';
+    if (turnRows.length > 0) {
+      excerpt = turnRows
+        .map((t) => `${String(t.role) === 'user' ? '用户' : '我'}：${sanitizeSingleLine(String(t.content ?? ''))}`)
+        .join(' / ');
+    } else {
+      const payload = safeJsonParseObject(evRow.payload_json);
+      const rawText =
+        typeof payload['text'] === 'string'
+          ? payload['text']
+          : typeof payload['content'] === 'string'
+            ? payload['content']
+            : '';
+      excerpt = sanitizeSingleLine(rawText);
+    }
+    out.push({
+      eventId: evId,
+      sourceKind: String(evRow.source_kind ?? 'unknown'),
+      createdAtMs: Number(evRow.created_at_ms ?? 0),
+      excerpt: clipCodePoints(excerpt || '（无文本摘录）', 180),
+    });
+  }
+  return out;
+}
+
+/** L2 精确展开：按 ID 批量读取 facts / episodes / memory_digests 完整正文及可选来源上下文。 */
+function readMemoryDetails(
+  conn: OwnerConnection,
+  input: { readonly ids: readonly string[]; readonly includeSourceEvents: boolean },
+): {
+  readonly items: Array<Record<string, unknown>>;
+  readonly missingIds: readonly string[];
+} {
+  const selectFact = conn.db.prepare(
+    `SELECT fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id, topic, title, tags_json
+     FROM facts WHERE fact_id = ? AND status = 'valid' LIMIT 1`,
+  );
+  const selectEp = conn.db.prepare(
+    `SELECT episode_id, summary, game_id, world_label, session_id, source_event_ids_json,
+            salience_count, emotion_tag, created_at_ms, status, topic, title, tags_json
+     FROM episodes WHERE episode_id = ? AND status = 'valid' LIMIT 1`,
+  );
+  const selectDigest = conn.db.prepare(
+    `SELECT digest_id, topic, title, summary, kind, item_count, created_at_ms, updated_at_ms, status
+     FROM memory_digests WHERE digest_id = ? AND status = 'valid' LIMIT 1`,
+  );
+
+  const items: Array<Record<string, unknown>> = [];
+  const missingIds: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawId of input.ids) {
+    const id = rawId.trim();
+    if (id === '' || seen.has(id)) continue;
+    seen.add(id);
+
+    const fRow = selectFact.get(id) as Record<string, unknown> | undefined;
+    if (fRow !== undefined) {
+      const fact = mapFactRow(fRow);
+      items.push({
+        kind: 'fact',
+        id: fact.factId,
+        fact,
+        ...(input.includeSourceEvents
+          ? { sourceEvents: loadSourceEventExcerpts(conn, [fact.sourceEventId]) }
+          : {}),
+      });
+      continue;
+    }
+
+    const eRow = selectEp.get(id) as Record<string, unknown> | undefined;
+    if (eRow !== undefined) {
+      const episode = mapEpisodeRow(eRow);
+      items.push({
+        kind: 'episode',
+        id: episode.episodeId,
+        episode,
+        ...(input.includeSourceEvents
+          ? { sourceEvents: loadSourceEventExcerpts(conn, episode.sourceEventIds) }
+          : {}),
+      });
+      continue;
+    }
+
+    const dRow = selectDigest.get(id) as Record<string, unknown> | undefined;
+    if (dRow !== undefined) {
+      const digest = mapDigestRow(dRow);
+      items.push({
+        kind: 'digest',
+        id: digest.digestId,
+        digest,
+      });
+      continue;
+    }
+
+    missingIds.push(id);
+  }
+
+  return { items, missingIds };
+}
+
 function runRecall(
   conn: OwnerConnection,
   input: {
@@ -1313,6 +2047,10 @@ function runRecall(
     readonly maxEpisodes: number;
     readonly recentEpisodeWindowMs: number;
     readonly maxProfileItems: number;
+    readonly topicPrefix: string | null;
+    readonly maxDigests: number;
+    readonly queryVector: Float32Array | null;
+    readonly embeddingModelId: string | null;
   },
 ): Record<string, unknown> {
   // 1. 精简动态画像（按类别优先级 + updated_at_ms DESC）
@@ -1353,7 +2091,7 @@ function runRecall(
       ? (conn.db
           .prepare(
             `SELECT episode_id, summary, game_id, world_label, session_id, source_event_ids_json,
-                    salience_count, emotion_tag, created_at_ms, status
+                    salience_count, emotion_tag, created_at_ms, status, topic, title, tags_json
              FROM episodes
              WHERE status = 'valid' AND created_at_ms >= ?
              ORDER BY created_at_ms DESC, salience_count DESC, rowid DESC
@@ -1365,141 +2103,396 @@ function runRecall(
   const recentEpisodes = recentRows.map(mapEpisodeRow);
   const recentIds = new Set(recentEpisodes.map((e) => e.episodeId));
 
-  // 3. 按需检索（FTS5 原生 bm25 主序 + created_at_ms DESC 次序；无 FTS5 时自动降级分词命中计数）
-  const queryTokens = extractSearchTokens(input.query);
-  const matchedMemories: Array<Record<string, unknown>> = [];
+  // 2.5 L0 主题目录概览
+  const directory = computeMemoryDirectory(conn);
 
-  if (queryTokens.length > 0 && (input.maxFacts > 0 || input.maxEpisodes > 0)) {
-    interface ScoredCandidate {
+  // 3. 按需混合检索（FTS5 + 本地 ONNX 向量 RRF 融合；支持纯 topicPrefix L1 目录浏览）
+  const queryTokens = extractSearchTokens(input.query);
+  const hasQuery = input.query.trim() !== '';
+  const matchedMemories: Array<Record<string, unknown>> = [];
+  const digests: Array<Record<string, unknown>> = [];
+  let vectorScanned = false;
+  let vectorMatchedAny = false;
+
+  if (!hasQuery && input.topicPrefix !== null) {
+    // L1 主题目录浏览模式：按 topicPrefix 返回最新条目，不依赖关键词
+    if (input.maxFacts > 0) {
+      const fRows = conn.db
+        .prepare(
+          `SELECT fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id, topic, title, tags_json
+           FROM facts WHERE status = 'valid' AND (topic = ? OR topic LIKE ?)
+           ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`,
+        )
+        .all(input.topicPrefix, `${input.topicPrefix}/%`, input.maxFacts) as Array<
+        Record<string, unknown>
+      >;
+      for (const r of fRows) {
+        matchedMemories.push({ kind: 'fact', fact: mapFactRow(r) });
+      }
+    }
+    if (input.maxEpisodes > 0) {
+      const eRows = conn.db
+        .prepare(
+          `SELECT episode_id, summary, game_id, world_label, session_id, source_event_ids_json,
+                  salience_count, emotion_tag, created_at_ms, status, topic, title, tags_json
+           FROM episodes WHERE status = 'valid' AND (topic = ? OR topic LIKE ?)
+           ORDER BY created_at_ms DESC, rowid DESC LIMIT ?`,
+        )
+        .all(input.topicPrefix, `${input.topicPrefix}/%`, input.maxEpisodes + recentIds.size) as Array<
+        Record<string, unknown>
+      >;
+      let taken = 0;
+      for (const r of eRows) {
+        const ep = mapEpisodeRow(r);
+        if (recentIds.has(ep.episodeId)) continue;
+        matchedMemories.push({ kind: 'episode', episode: ep });
+        taken += 1;
+        if (taken >= input.maxEpisodes) break;
+      }
+    }
+    if (input.maxDigests > 0) {
+      const dRows = conn.db
+        .prepare(
+          `SELECT digest_id, topic, title, summary, kind, item_count, created_at_ms, updated_at_ms, status
+           FROM memory_digests WHERE status = 'valid' AND (topic = ? OR topic LIKE ?)
+           ORDER BY updated_at_ms DESC, rowid DESC LIMIT ?`,
+        )
+        .all(input.topicPrefix, `${input.topicPrefix}/%`, input.maxDigests) as Array<
+        Record<string, unknown>
+      >;
+      for (const r of dRows) digests.push(mapDigestRow(r));
+    }
+  } else if ((queryTokens.length > 0 || input.queryVector !== null) && (input.maxFacts > 0 || input.maxEpisodes > 0 || input.maxDigests > 0)) {
+    interface FusionEntry {
+      readonly key: string;
       readonly kind: 'fact' | 'episode';
-      readonly primaryScore: number; // 越小越优：FTS5 为 bm25（负数越小越相关），降级为 -hits
       readonly createdAtMs: number;
       readonly item: Record<string, unknown>;
+      lexRank: number | null;
+      lexPrimaryScore: number;
+      vecRank: number | null;
+      vecSim: number;
     }
-    const candidates: ScoredCandidate[] = [];
+    const fused = new Map<string, FusionEntry>();
+    const factPoolLimit = Math.max(input.maxFacts * 4, 24);
+    const epPoolLimit = Math.max((input.maxEpisodes + recentIds.size) * 4, 24);
 
-    if (conn.fts5Enabled) {
-      const ftsExpr = buildFts5OrQuery(queryTokens);
-      if (ftsExpr !== '') {
-        // 按类型分路 JOIN 检索，既防止高词频 facts 饿死 episodes，又在 SQL 侧直接完成
-        // bm25 主序 + created_at_ms DESC 次序截断，避免同分场景漏掉最新记录。
+    // 3a. 词法召回（FTS5 BM25 或 2-gram 降级）
+    if (queryTokens.length > 0 && (input.maxFacts > 0 || input.maxEpisodes > 0)) {
+      if (conn.fts5Enabled) {
+        const ftsExpr = buildFts5OrQuery(queryTokens);
+        if (ftsExpr !== '') {
+          if (input.maxFacts > 0) {
+            const factHits = conn.db
+              .prepare(
+                `SELECT f.fact_id, f.content, f.source_event_id, f.source_actor_id,
+                        f.created_at_ms, f.status, f.trust_kind, f.game_id, f.topic, f.title, f.tags_json,
+                        bm25(memory_fts) AS rank
+                 FROM memory_fts
+                 JOIN facts f
+                   ON memory_fts.item_kind = 'fact' AND memory_fts.item_id = f.fact_id
+                 WHERE memory_fts MATCH ? AND f.status = 'valid'
+                 ORDER BY rank ASC, f.created_at_ms DESC, f.rowid DESC
+                 LIMIT ?`,
+              )
+              .all(ftsExpr, factPoolLimit) as Array<Record<string, unknown>>;
+
+            let rankIdx = 0;
+            for (const row of factHits) {
+              const fact = mapFactRow(row);
+              if (!matchesTopicPrefix(fact.topic, input.topicPrefix)) continue;
+              const key = `fact:${fact.factId}`;
+              if (fused.has(key)) continue;
+              rankIdx += 1;
+              const rawRank = row['rank'];
+              const rank = typeof rawRank === 'number' && Number.isFinite(rawRank) ? rawRank : 0;
+              fused.set(key, {
+                key,
+                kind: 'fact',
+                createdAtMs: fact.createdAtMs,
+                item: { kind: 'fact', fact },
+                lexRank: rankIdx,
+                lexPrimaryScore: rank,
+                vecRank: null,
+                vecSim: 0,
+              });
+            }
+          }
+
+          if (input.maxEpisodes > 0) {
+            const epHits = conn.db
+              .prepare(
+                `SELECT e.episode_id, e.summary, e.game_id, e.world_label, e.session_id,
+                        e.source_event_ids_json, e.salience_count, e.emotion_tag,
+                        e.created_at_ms, e.status, e.topic, e.title, e.tags_json,
+                        bm25(memory_fts) AS rank
+                 FROM memory_fts
+                 JOIN episodes e
+                   ON memory_fts.item_kind = 'episode' AND memory_fts.item_id = e.episode_id
+                 WHERE memory_fts MATCH ? AND e.status = 'valid'
+                 ORDER BY rank ASC, e.created_at_ms DESC, e.rowid DESC
+                 LIMIT ?`,
+              )
+              .all(ftsExpr, epPoolLimit) as Array<Record<string, unknown>>;
+
+            let rankIdx = 0;
+            for (const row of epHits) {
+              const ep = mapEpisodeRow(row);
+              if (recentIds.has(ep.episodeId)) continue;
+              if (!matchesTopicPrefix(ep.topic, input.topicPrefix)) continue;
+              const key = `episode:${ep.episodeId}`;
+              if (fused.has(key)) continue;
+              rankIdx += 1;
+              const rawRank = row['rank'];
+              const rank = typeof rawRank === 'number' && Number.isFinite(rawRank) ? rawRank : 0;
+              fused.set(key, {
+                key,
+                kind: 'episode',
+                createdAtMs: ep.createdAtMs,
+                item: { kind: 'episode', episode: ep },
+                lexRank: rankIdx,
+                lexPrimaryScore: rank,
+                vecRank: null,
+                vecSim: 0,
+              });
+            }
+          }
+        }
+      } else {
+        // 无 FTS5 降级路径
+        const lexList: Array<{
+          key: string;
+          kind: 'fact' | 'episode';
+          hits: number;
+          createdAtMs: number;
+          item: Record<string, unknown>;
+        }> = [];
         if (input.maxFacts > 0) {
-          const factHits = conn.db
+          const allFacts = conn.db
             .prepare(
-              `SELECT f.fact_id, f.content, f.source_event_id, f.source_actor_id,
-                      f.created_at_ms, f.status, f.trust_kind, f.game_id,
-                      bm25(memory_fts) AS rank
-               FROM memory_fts
-               JOIN facts f
-                 ON memory_fts.item_kind = 'fact' AND memory_fts.item_id = f.fact_id
-               WHERE memory_fts MATCH ? AND f.status = 'valid'
-               ORDER BY rank ASC, f.created_at_ms DESC, f.rowid DESC
-               LIMIT ?`,
+              `SELECT fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id, topic, title, tags_json
+               FROM facts WHERE status = 'valid'`,
             )
-            .all(ftsExpr, input.maxFacts) as Array<Record<string, unknown>>;
-
-          const seenFacts = new Set<string>();
-          for (const row of factHits) {
-            const fact = mapFactRow(row);
-            if (seenFacts.has(fact.factId)) continue;
-            seenFacts.add(fact.factId);
-            const rawRank = row['rank'];
-            const rank = typeof rawRank === 'number' && Number.isFinite(rawRank) ? rawRank : 0;
-            candidates.push({
-              kind: 'fact',
-              primaryScore: rank,
-              createdAtMs: fact.createdAtMs,
-              item: { kind: 'fact', fact },
-            });
+            .all() as Array<Record<string, unknown>>;
+          for (const r of allFacts) {
+            const fact = mapFactRow(r);
+            if (!matchesTopicPrefix(fact.topic, input.topicPrefix)) continue;
+            const hits = countTokenHits(
+              queryTokens,
+              buildFactFtsText(fact.content, fact.topic, fact.title, fact.tags),
+            );
+            if (hits > 0) {
+              lexList.push({
+                key: `fact:${fact.factId}`,
+                kind: 'fact',
+                hits,
+                createdAtMs: fact.createdAtMs,
+                item: { kind: 'fact', fact },
+              });
+            }
           }
         }
-
         if (input.maxEpisodes > 0) {
-          const epLimit = input.maxEpisodes + recentIds.size;
-          const epHits = conn.db
+          const allEps = conn.db
             .prepare(
-              `SELECT e.episode_id, e.summary, e.game_id, e.world_label, e.session_id,
-                      e.source_event_ids_json, e.salience_count, e.emotion_tag,
-                      e.created_at_ms, e.status,
-                      bm25(memory_fts) AS rank
-               FROM memory_fts
-               JOIN episodes e
-                 ON memory_fts.item_kind = 'episode' AND memory_fts.item_id = e.episode_id
-               WHERE memory_fts MATCH ? AND e.status = 'valid'
-               ORDER BY rank ASC, e.created_at_ms DESC, e.rowid DESC
-               LIMIT ?`,
+              `SELECT episode_id, summary, game_id, world_label, session_id, source_event_ids_json,
+                      salience_count, emotion_tag, created_at_ms, status, topic, title, tags_json
+               FROM episodes WHERE status = 'valid'`,
             )
-            .all(ftsExpr, epLimit) as Array<Record<string, unknown>>;
+            .all() as Array<Record<string, unknown>>;
+          for (const r of allEps) {
+            const ep = mapEpisodeRow(r);
+            if (recentIds.has(ep.episodeId)) continue;
+            if (!matchesTopicPrefix(ep.topic, input.topicPrefix)) continue;
+            const hits = countTokenHits(
+              queryTokens,
+              buildEpisodeFtsText(ep.summary, ep.emotionTag, ep.topic, ep.title, ep.tags),
+            );
+            if (hits > 0) {
+              lexList.push({
+                key: `episode:${ep.episodeId}`,
+                kind: 'episode',
+                hits,
+                createdAtMs: ep.createdAtMs,
+                item: { kind: 'episode', episode: ep },
+              });
+            }
+          }
+        }
+        lexList.sort((a, b) => b.hits - a.hits || b.createdAtMs - a.createdAtMs);
+        let factRank = 0;
+        let epRank = 0;
+        for (const c of lexList) {
+          const r = c.kind === 'fact' ? ++factRank : ++epRank;
+          fused.set(c.key, {
+            key: c.key,
+            kind: c.kind,
+            createdAtMs: c.createdAtMs,
+            item: c.item,
+            lexRank: r,
+            lexPrimaryScore: -c.hits,
+            vecRank: null,
+            vecSim: 0,
+          });
+        }
+      }
+    }
 
-          const seenEps = new Set<string>();
-          for (const row of epHits) {
-            const ep = mapEpisodeRow(row);
-            if (recentIds.has(ep.episodeId) || seenEps.has(ep.episodeId)) continue;
-            seenEps.add(ep.episodeId);
-            const rawRank = row['rank'];
-            const rank = typeof rawRank === 'number' && Number.isFinite(rawRank) ? rawRank : 0;
-            candidates.push({
-              kind: 'episode',
-              primaryScore: rank,
-              createdAtMs: ep.createdAtMs,
-              item: { kind: 'episode', episode: ep },
-            });
-          }
-        }
-      }
-    } else {
-      // 无 FTS5 降级路径：命中分词项数降序 → created_at_ms 降序
+    // 3b. 本地 ONNX 向量语义召回（若调用方传入 queryVector）
+    const digestVecScores = new Map<string, number>();
+    if (input.queryVector !== null && input.embeddingModelId !== null) {
+      const qVec = input.queryVector;
+      const expectedDims = qVec.length;
+
       if (input.maxFacts > 0) {
-        const allFacts = conn.db
+        const vecFactRows = conn.db
           .prepare(
-            `SELECT fact_id, content, source_event_id, source_actor_id, created_at_ms, status, trust_kind, game_id
-             FROM facts WHERE status = 'valid'`,
+            `SELECT f.fact_id, f.content, f.source_event_id, f.source_actor_id,
+                    f.created_at_ms, f.status, f.trust_kind, f.game_id, f.topic, f.title, f.tags_json,
+                    e.dims, e.vector
+             FROM memory_embeddings e
+             JOIN facts f
+               ON e.item_kind = 'fact' AND e.item_id = f.fact_id
+             WHERE e.model_id = ? AND e.dims = ? AND f.status = 'valid'`,
           )
-          .all() as Array<Record<string, unknown>>;
-        for (const r of allFacts) {
+          .all(input.embeddingModelId, expectedDims) as Array<Record<string, unknown>>;
+
+        if (vecFactRows.length > 0) vectorScanned = true;
+        const vecHits: Array<{ fact: ReturnType<typeof mapFactRow>; sim: number }> = [];
+        for (const r of vecFactRows) {
+          const rawBlob = r['vector'];
+          if (!(rawBlob instanceof Uint8Array)) continue;
+          const vec = decodeFloat32Vector(rawBlob, expectedDims);
+          if (vec === null) continue;
           const fact = mapFactRow(r);
-          const hits = countTokenHits(queryTokens, fact.content);
-          if (hits > 0) {
-            candidates.push({
+          if (!matchesTopicPrefix(fact.topic, input.topicPrefix)) continue;
+          const sim = dotProductNormalized(qVec, vec);
+          if (sim >= MIN_VECTOR_SIMILARITY) {
+            vecHits.push({ fact, sim });
+          }
+        }
+        vecHits.sort((a, b) => b.sim - a.sim || b.fact.createdAtMs - a.fact.createdAtMs);
+        if (vecHits.length > 0) vectorMatchedAny = true;
+        for (let i = 0; i < Math.min(vecHits.length, factPoolLimit); i += 1) {
+          const hit = vecHits[i]!;
+          const key = `fact:${hit.fact.factId}`;
+          const existing = fused.get(key);
+          if (existing !== undefined) {
+            existing.vecRank = i + 1;
+            existing.vecSim = hit.sim;
+          } else {
+            fused.set(key, {
+              key,
               kind: 'fact',
-              primaryScore: -hits,
-              createdAtMs: fact.createdAtMs,
-              item: { kind: 'fact', fact },
+              createdAtMs: hit.fact.createdAtMs,
+              item: { kind: 'fact', fact: hit.fact },
+              lexRank: null,
+              lexPrimaryScore: 0,
+              vecRank: i + 1,
+              vecSim: hit.sim,
             });
           }
         }
       }
+
       if (input.maxEpisodes > 0) {
-        const allEps = conn.db
+        const vecEpRows = conn.db
           .prepare(
-            `SELECT episode_id, summary, game_id, world_label, session_id, source_event_ids_json,
-                    salience_count, emotion_tag, created_at_ms, status
-             FROM episodes WHERE status = 'valid'`,
+            `SELECT ep.episode_id, ep.summary, ep.game_id, ep.world_label, ep.session_id,
+                    ep.source_event_ids_json, ep.salience_count, ep.emotion_tag,
+                    ep.created_at_ms, ep.status, ep.topic, ep.title, ep.tags_json,
+                    e.dims, e.vector
+             FROM memory_embeddings e
+             JOIN episodes ep
+               ON e.item_kind = 'episode' AND e.item_id = ep.episode_id
+             WHERE e.model_id = ? AND e.dims = ? AND ep.status = 'valid'`,
           )
-          .all() as Array<Record<string, unknown>>;
-        for (const r of allEps) {
+          .all(input.embeddingModelId, expectedDims) as Array<Record<string, unknown>>;
+
+        if (vecEpRows.length > 0) vectorScanned = true;
+        const vecHits: Array<{ ep: ReturnType<typeof mapEpisodeRow>; sim: number }> = [];
+        for (const r of vecEpRows) {
+          const rawBlob = r['vector'];
+          if (!(rawBlob instanceof Uint8Array)) continue;
+          const vec = decodeFloat32Vector(rawBlob, expectedDims);
+          if (vec === null) continue;
           const ep = mapEpisodeRow(r);
           if (recentIds.has(ep.episodeId)) continue;
-          const hits = countTokenHits(
-            queryTokens,
-            `${ep.summary} ${ep.emotionTag ?? ''}`,
-          );
-          if (hits > 0) {
-            candidates.push({
+          if (!matchesTopicPrefix(ep.topic, input.topicPrefix)) continue;
+          const sim = dotProductNormalized(qVec, vec);
+          if (sim >= MIN_VECTOR_SIMILARITY) {
+            vecHits.push({ ep, sim });
+          }
+        }
+        vecHits.sort((a, b) => b.sim - a.sim || b.ep.createdAtMs - a.ep.createdAtMs);
+        if (vecHits.length > 0) vectorMatchedAny = true;
+        for (let i = 0; i < Math.min(vecHits.length, epPoolLimit); i += 1) {
+          const hit = vecHits[i]!;
+          const key = `episode:${hit.ep.episodeId}`;
+          const existing = fused.get(key);
+          if (existing !== undefined) {
+            existing.vecRank = i + 1;
+            existing.vecSim = hit.sim;
+          } else {
+            fused.set(key, {
+              key,
               kind: 'episode',
-              primaryScore: -hits,
-              createdAtMs: ep.createdAtMs,
-              item: { kind: 'episode', episode: ep },
+              createdAtMs: hit.ep.createdAtMs,
+              item: { kind: 'episode', episode: hit.ep },
+              lexRank: null,
+              lexPrimaryScore: 0,
+              vecRank: i + 1,
+              vecSim: hit.sim,
             });
+          }
+        }
+      }
+
+      if (input.maxDigests > 0) {
+        const vecDigestRows = conn.db
+          .prepare(
+            `SELECT d.digest_id, e.vector
+             FROM memory_embeddings e
+             JOIN memory_digests d
+               ON e.item_kind = 'digest' AND e.item_id = d.digest_id
+             WHERE e.model_id = ? AND e.dims = ? AND d.status = 'valid'`,
+          )
+          .all(input.embeddingModelId, expectedDims) as Array<{
+            digest_id?: unknown;
+            vector?: unknown;
+          }>;
+        if (vecDigestRows.length > 0) vectorScanned = true;
+        for (const r of vecDigestRows) {
+          if (!(r.vector instanceof Uint8Array)) continue;
+          const vec = decodeFloat32Vector(r.vector, expectedDims);
+          if (vec === null) continue;
+          const sim = dotProductNormalized(qVec, vec);
+          if (sim >= MIN_VECTOR_SIMILARITY) {
+            digestVecScores.set(String(r.digest_id ?? ''), sim);
+            vectorMatchedAny = true;
           }
         }
       }
     }
 
-    // 主序：bm25 / -hits 升序；次序：created_at_ms 降序（同相关度最近优先）
-    candidates.sort(
-      (a, b) => a.primaryScore - b.primaryScore || b.createdAtMs - a.createdAtMs,
-    );
+    // 3c. RRF 融合排序（纯词法模式保留原 bm25 / -hits 主序 + created_at_ms DESC 次序）
+    const candidates = [...fused.values()];
+    if (vectorMatchedAny) {
+      const rrfOf = (c: FusionEntry): number =>
+        (c.lexRank !== null ? 1 / (RRF_K + c.lexRank) : 0) +
+        (c.vecRank !== null ? 1.15 / (RRF_K + c.vecRank) : 0);
+      candidates.sort(
+        (a, b) =>
+          rrfOf(b) - rrfOf(a) ||
+          b.vecSim - a.vecSim ||
+          a.lexPrimaryScore - b.lexPrimaryScore ||
+          b.createdAtMs - a.createdAtMs,
+      );
+    } else {
+      candidates.sort(
+        (a, b) => a.lexPrimaryScore - b.lexPrimaryScore || b.createdAtMs - a.createdAtMs,
+      );
+    }
 
     let factsTaken = 0;
     let episodesTaken = 0;
@@ -1515,25 +2508,78 @@ function runRecall(
       }
       if (factsTaken >= input.maxFacts && episodesTaken >= input.maxEpisodes) break;
     }
+
+    // 3d. 高层摘要召回（memory_digests：向量相似度 + 词元命中）
+    if (input.maxDigests > 0) {
+      const allDigests = conn.db
+        .prepare(
+          `SELECT digest_id, topic, title, summary, kind, item_count, created_at_ms, updated_at_ms, status
+           FROM memory_digests WHERE status = 'valid'`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      const scoredDigests: Array<{ digest: ReturnType<typeof mapDigestRow>; score: number }> = [];
+      for (const r of allDigests) {
+        const d = mapDigestRow(r);
+        if (!matchesTopicPrefix(d.topic, input.topicPrefix)) continue;
+        const hits =
+          queryTokens.length > 0
+            ? countTokenHits(queryTokens, `${d.topic.replace(/\//g, ' ')} ${d.title} ${d.summary}`)
+            : 0;
+        const sim = digestVecScores.get(d.digestId) ?? 0;
+        if (hits > 0 || sim >= MIN_VECTOR_SIMILARITY) {
+          scoredDigests.push({ digest: d, score: sim * 3 + hits });
+        }
+      }
+      scoredDigests.sort(
+        (a, b) => b.score - a.score || b.digest.updatedAtMs - a.digest.updatedAtMs,
+      );
+      for (const s of scoredDigests.slice(0, input.maxDigests)) {
+        digests.push(s.digest);
+      }
+    }
   }
+
+  const retrievalMode: 'hybrid' | 'fts' | 'vector' | 'like' = vectorScanned
+    ? conn.fts5Enabled
+      ? 'hybrid'
+      : 'vector'
+    : conn.fts5Enabled
+      ? 'fts'
+      : 'like';
 
   return {
     profile,
     recentEpisodes,
     matchedMemories,
+    directory,
+    digests,
+    retrievalMode,
   };
 }
 
 function mapFactRow(r: Record<string, unknown>) {
+  const content = String(r['content']);
+  const topic =
+    typeof r['topic'] === 'string' && r['topic'].trim() !== ''
+      ? r['topic'].trim()
+      : DEFAULT_FACT_TOPIC;
+  const title =
+    typeof r['title'] === 'string' && r['title'].trim() !== ''
+      ? r['title'].trim()
+      : deriveMemoryTitle(content);
+  const tags = parseTagsJson(r['tags_json']);
   return {
     factId: String(r['fact_id']),
-    content: String(r['content']),
+    content,
     sourceEventId: String(r['source_event_id']),
     sourceActorId: String(r['source_actor_id']),
     createdAtMs: Number(r['created_at_ms']),
     status: String(r['status']),
     trustKind: String(r['trust_kind']),
     gameId: r['game_id'] === null || r['game_id'] === undefined ? null : String(r['game_id']),
+    topic,
+    title,
+    tags,
   };
 }
 
@@ -1547,9 +2593,19 @@ function mapEpisodeRow(r: Record<string, unknown>) {
   } catch {
     sourceEventIds = [];
   }
+  const summary = String(r['summary']);
+  const topic =
+    typeof r['topic'] === 'string' && r['topic'].trim() !== ''
+      ? r['topic'].trim()
+      : DEFAULT_EPISODE_TOPIC;
+  const title =
+    typeof r['title'] === 'string' && r['title'].trim() !== ''
+      ? r['title'].trim()
+      : deriveMemoryTitle(summary);
+  const tags = parseTagsJson(r['tags_json']);
   return {
     episodeId: String(r['episode_id']),
-    summary: String(r['summary']),
+    summary,
     gameId: r['game_id'] === null || r['game_id'] === undefined ? null : String(r['game_id']),
     worldLabel:
       r['world_label'] === null || r['world_label'] === undefined
@@ -1564,6 +2620,9 @@ function mapEpisodeRow(r: Record<string, unknown>) {
         : String(r['emotion_tag']),
     createdAtMs: Number(r['created_at_ms']),
     status: String(r['status']),
+    topic,
+    title,
+    tags,
   };
 }
 
@@ -1661,7 +2720,7 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
       enforceKeys(
         a,
         ['factId', 'content', 'sourceEventId', 'sourceActorId', 'createdAtMs', 'trustKind'],
-        ['gameId'],
+        ['gameId', 'topic', 'title', 'tags'],
       );
       requireString(a['factId'], 'factId');
       requireString(a['content'], 'content');
@@ -1677,8 +2736,10 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
       if (gameId !== null && typeof gameId !== 'string') {
         throw new MemoryError('INVALID_PARAMS', 'gameId 必须是字符串或 null');
       }
-
-      const tokens = tokenizeForIndex(a['content']);
+      const topic = normalizeTopic(a['topic'], DEFAULT_FACT_TOPIC);
+      const title = deriveMemoryTitle(a['content'] as string, a['title']);
+      const tags = normalizeTags(a['tags']);
+      const tokens = tokenizeForIndex(buildFactFtsText(a['content'] as string, topic, title, tags));
       conn.db.exec('BEGIN');
       try {
         conn.insertFact.run(
@@ -1689,6 +2750,9 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
           a['createdAtMs'],
           trust,
           gameId,
+          topic,
+          title,
+          JSON.stringify(tags),
         );
         if (tokens !== '') {
           conn.insertFts?.run('fact', a['factId'], tokens);
@@ -1699,14 +2763,14 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
         safeRollback(conn.db);
         throw err;
       }
-      return { factId: a['factId'] };
+      return { factId: a['factId'], topic, title, tags };
     }
 
     case 'appendEpisode': {
       enforceKeys(
         a,
         ['episodeId', 'summary', 'sessionId', 'sourceEventIds', 'salienceCount', 'createdAtMs'],
-        ['gameId', 'worldLabel', 'emotionTag'],
+        ['gameId', 'worldLabel', 'emotionTag', 'topic', 'title', 'tags'],
       );
       requireString(a['episodeId'], 'episodeId');
       if (a['episodeId'].trim() === '') {
@@ -1751,6 +2815,9 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
       if (emotionTag !== null && typeof emotionTag !== 'string') {
         throw new MemoryError('INVALID_PARAMS', 'emotionTag 必须是字符串或 null');
       }
+      const topic = normalizeTopic(a['topic'], DEFAULT_EPISODE_TOPIC);
+      const title = deriveMemoryTitle(a['summary'] as string, a['title']);
+      const tags = normalizeTags(a['tags']);
 
       // 强溯源校验：引用的每条 eventId 都必须已存在于本库 events 表
       for (const evId of sourceEventIds) {
@@ -1763,7 +2830,9 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
         }
       }
 
-      const tokens = tokenizeForIndex(`${a['summary']} ${emotionTag ?? ''}`);
+      const tokens = tokenizeForIndex(
+        buildEpisodeFtsText(a['summary'] as string, emotionTag, topic, title, tags),
+      );
       conn.db.exec('BEGIN');
       try {
         const res = conn.insertEpisode.run(
@@ -1776,6 +2845,9 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
           a['salienceCount'],
           emotionTag,
           a['createdAtMs'],
+          topic,
+          title,
+          JSON.stringify(tags),
         );
         const inserted = Number(res.changes ?? 0) > 0;
         if (inserted) {
@@ -1785,7 +2857,7 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
           evictOverflowEpisodes(conn);
         }
         conn.db.exec('COMMIT');
-        return { episodeId: a['episodeId'], inserted };
+        return { episodeId: a['episodeId'], inserted, topic, title, tags };
       } catch (err: unknown) {
         safeRollback(conn.db);
         throw err;
@@ -1928,7 +3000,18 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
       enforceKeys(
         a,
         ['query'],
-        ['nowMs', 'maxFacts', 'maxEpisodes', 'recentEpisodeWindowMs', 'maxProfileItems'],
+        [
+          'nowMs',
+          'maxFacts',
+          'maxEpisodes',
+          'recentEpisodeWindowMs',
+          'maxProfileItems',
+          'topicPrefix',
+          'maxDigests',
+          'queryVectorBytes',
+          'embeddingModelId',
+          'embeddingDims',
+        ],
       );
       const query = a['query'];
       requireString(query, 'query');
@@ -1951,6 +3034,31 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
       if (maxProfileItems > 64) {
         throw new MemoryError('INVALID_PARAMS', 'maxProfileItems 上限 64');
       }
+      const topicPrefix = normalizeTopicPrefix(a['topicPrefix']);
+      const maxDigests = a['maxDigests'] ?? 2;
+      requireNonNegInt(maxDigests, 'maxDigests');
+      if (maxDigests > 16) throw new MemoryError('INVALID_PARAMS', 'maxDigests 上限 16');
+
+      let queryVector: Float32Array | null = null;
+      let embeddingModelId: string | null = null;
+      if (a['queryVectorBytes'] !== undefined && a['embeddingModelId'] !== undefined) {
+        const rawVec = a['queryVectorBytes'];
+        const rawDims = a['embeddingDims'];
+        const rawModel = a['embeddingModelId'];
+        if (
+          rawVec instanceof Uint8Array &&
+          typeof rawDims === 'number' &&
+          Number.isInteger(rawDims) &&
+          rawDims > 0 &&
+          rawDims <= 4096 &&
+          typeof rawModel === 'string' &&
+          rawModel.trim() !== ''
+        ) {
+          queryVector = decodeFloat32Vector(rawVec, rawDims);
+          embeddingModelId = queryVector !== null ? rawModel.trim() : null;
+        }
+      }
+
       return runRecall(conn, {
         query,
         nowMs,
@@ -1958,7 +3066,238 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
         maxEpisodes,
         recentEpisodeWindowMs,
         maxProfileItems,
+        topicPrefix,
+        maxDigests,
+        queryVector,
+        embeddingModelId,
       });
+    }
+
+    case 'listDirectory': {
+      enforceKeys(a, []);
+      return { directory: computeMemoryDirectory(conn) };
+    }
+
+    case 'readDetails': {
+      enforceKeys(a, ['ids'], ['includeSourceEvents']);
+      const rawIds = a['ids'];
+      if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 16) {
+        throw new MemoryError('INVALID_PARAMS', 'readDetails.ids 必须是 1–16 项非空数组');
+      }
+      const ids: string[] = [];
+      for (const item of rawIds) {
+        if (typeof item !== 'string' || item.trim() === '') {
+          throw new MemoryError('INVALID_PARAMS', 'readDetails.ids 含非法项');
+        }
+        ids.push(item.trim());
+      }
+      const includeSourceEvents = a['includeSourceEvents'] !== false;
+      return readMemoryDetails(conn, { ids, includeSourceEvents });
+    }
+
+    case 'upsertDigest': {
+      enforceKeys(
+        a,
+        ['digestId', 'topic', 'title', 'summary', 'kind', 'nowMs'],
+        ['itemCount', 'sourceIds'],
+      );
+      requireString(a['digestId'], 'digestId');
+      if (a['digestId'].trim() === '' || [...a['digestId']].length > 96) {
+        throw new MemoryError('INVALID_PARAMS', 'digestId 必须为 1–96 字');
+      }
+      const topic = normalizeTopic(a['topic'], DEFAULT_FACT_TOPIC);
+      requireString(a['title'], 'title');
+      const title = deriveMemoryTitle(a['summary'] as string, a['title']);
+      requireString(a['summary'], 'summary');
+      const summary = clipCodePoints(sanitizeSingleLine(a['summary'] as string), MAX_DIGEST_SUMMARY_CHARS);
+      if (summary === '') throw new MemoryError('INVALID_PARAMS', 'digest.summary 不能为空');
+      const kind = a['kind'];
+      if (typeof kind !== 'string' || !DIGEST_KINDS.has(kind)) {
+        throw new MemoryError('INVALID_PARAMS', `digest.kind 非法：${String(kind)}`);
+      }
+      const nowMs = a['nowMs'];
+      requireNonNegInt(nowMs, 'nowMs');
+      const itemCount = a['itemCount'] ?? 1;
+      requireNonNegInt(itemCount, 'itemCount');
+      const normalizedCount = Math.max(1, itemCount);
+      const sourceIds: string[] = [];
+      if (a['sourceIds'] !== undefined) {
+        if (!Array.isArray(a['sourceIds'])) {
+          throw new MemoryError('INVALID_PARAMS', 'digest.sourceIds 必须是数组');
+        }
+        for (const s of a['sourceIds']) {
+          if (typeof s === 'string' && s.trim() !== '' && !sourceIds.includes(s.trim())) {
+            sourceIds.push(s.trim());
+          }
+          if (sourceIds.length >= 24) break;
+        }
+      }
+
+      conn.db.exec('BEGIN');
+      try {
+        conn.db
+          .prepare(
+            `INSERT INTO memory_digests (
+               digest_id, topic, title, summary, kind, item_count, source_ids_json, created_at_ms, updated_at_ms, status
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')
+             ON CONFLICT(digest_id) DO UPDATE SET
+               topic = excluded.topic,
+               title = excluded.title,
+               summary = excluded.summary,
+               kind = excluded.kind,
+               item_count = excluded.item_count,
+               source_ids_json = excluded.source_ids_json,
+               updated_at_ms = excluded.updated_at_ms,
+               status = 'valid'`,
+          )
+          .run(
+            a['digestId'].trim(),
+            topic,
+            title,
+            summary,
+            kind,
+            normalizedCount,
+            JSON.stringify(sourceIds),
+            nowMs,
+            nowMs,
+          );
+        conn.deleteEmbedding.run('digest', a['digestId'].trim());
+        evictOverflowDigests(conn);
+        conn.db.exec('COMMIT');
+      } catch (err: unknown) {
+        safeRollback(conn.db);
+        throw err;
+      }
+      const row = conn.db
+        .prepare(
+          'SELECT digest_id, topic, title, summary, kind, item_count, created_at_ms, updated_at_ms, status FROM memory_digests WHERE digest_id = ?',
+        )
+        .get(a['digestId'].trim()) as Record<string, unknown>;
+      return { digest: mapDigestRow(row) };
+    }
+
+    case 'storeEmbedding': {
+      enforceKeys(a, ['itemKind', 'itemId', 'modelId', 'dims', 'vectorBytes', 'updatedAtMs']);
+      const itemKind = a['itemKind'];
+      if (typeof itemKind !== 'string' || !EMBEDDING_ITEM_KINDS.has(itemKind)) {
+        throw new MemoryError('INVALID_PARAMS', `storeEmbedding.itemKind 非法：${String(itemKind)}`);
+      }
+      requireString(a['itemId'], 'itemId');
+      requireString(a['modelId'], 'modelId');
+      const dims = a['dims'];
+      requireNonNegInt(dims, 'dims');
+      if (dims < 1 || dims > 4096) {
+        throw new MemoryError('INVALID_PARAMS', 'storeEmbedding.dims 超出范围');
+      }
+      const vecBytes = a['vectorBytes'];
+      if (!(vecBytes instanceof Uint8Array) || vecBytes.byteLength !== dims * 4) {
+        throw new MemoryError('INVALID_PARAMS', 'storeEmbedding.vectorBytes 长度与 dims 不匹配');
+      }
+      requireNonNegInt(a['updatedAtMs'], 'updatedAtMs');
+
+      const exists =
+        itemKind === 'fact'
+          ? conn.db.prepare("SELECT 1 AS ok FROM facts WHERE fact_id = ? AND status = 'valid'").get(a['itemId'])
+          : itemKind === 'episode'
+            ? conn.db
+                .prepare("SELECT 1 AS ok FROM episodes WHERE episode_id = ? AND status = 'valid'")
+                .get(a['itemId'])
+            : conn.db
+                .prepare("SELECT 1 AS ok FROM memory_digests WHERE digest_id = ? AND status = 'valid'")
+                .get(a['itemId']);
+      if (exists === undefined) {
+        return { stored: false };
+      }
+      conn.upsertEmbedding.run(
+        itemKind,
+        a['itemId'],
+        (a['modelId'] as string).trim(),
+        dims,
+        vecBytes,
+        a['updatedAtMs'],
+      );
+      return { stored: true };
+    }
+
+    case 'listMissingEmbeddings': {
+      enforceKeys(a, ['modelId'], ['limit']);
+      requireString(a['modelId'], 'modelId');
+      const modelId = (a['modelId'] as string).trim();
+      const limit = Math.max(1, Math.min(200, Number(a['limit'] ?? 32)));
+      const items: Array<{ readonly itemKind: 'fact' | 'episode' | 'digest'; readonly itemId: string; readonly text: string }> = [];
+
+      const missingFacts = conn.db
+        .prepare(
+          `SELECT f.fact_id, f.content, f.topic, f.title, f.tags_json
+           FROM facts f
+           LEFT JOIN memory_embeddings e
+             ON e.item_kind = 'fact' AND e.item_id = f.fact_id AND e.model_id = ?
+           WHERE f.status = 'valid' AND e.item_id IS NULL
+           ORDER BY f.created_at_ms DESC LIMIT ?`,
+        )
+        .all(modelId, limit) as Array<Record<string, unknown>>;
+      for (const r of missingFacts) {
+        items.push({
+          itemKind: 'fact',
+          itemId: String(r['fact_id']),
+          text: buildFactFtsText(
+            String(r['content'] ?? ''),
+            String(r['topic'] ?? DEFAULT_FACT_TOPIC),
+            String(r['title'] ?? ''),
+            parseTagsJson(r['tags_json']),
+          ),
+        });
+      }
+
+      if (items.length < limit) {
+        const rem = limit - items.length;
+        const missingEps = conn.db
+          .prepare(
+            `SELECT ep.episode_id, ep.summary, ep.emotion_tag, ep.topic, ep.title, ep.tags_json
+             FROM episodes ep
+             LEFT JOIN memory_embeddings e
+               ON e.item_kind = 'episode' AND e.item_id = ep.episode_id AND e.model_id = ?
+             WHERE ep.status = 'valid' AND e.item_id IS NULL
+             ORDER BY ep.created_at_ms DESC LIMIT ?`,
+          )
+          .all(modelId, rem) as Array<Record<string, unknown>>;
+        for (const r of missingEps) {
+          items.push({
+            itemKind: 'episode',
+            itemId: String(r['episode_id']),
+            text: buildEpisodeFtsText(
+              String(r['summary'] ?? ''),
+              typeof r['emotion_tag'] === 'string' ? r['emotion_tag'] : null,
+              String(r['topic'] ?? DEFAULT_EPISODE_TOPIC),
+              String(r['title'] ?? ''),
+              parseTagsJson(r['tags_json']),
+            ),
+          });
+        }
+      }
+
+      if (items.length < limit) {
+        const rem = limit - items.length;
+        const missingDigests = conn.db
+          .prepare(
+            `SELECT d.digest_id, d.topic, d.title, d.summary
+             FROM memory_digests d
+             LEFT JOIN memory_embeddings e
+               ON e.item_kind = 'digest' AND e.item_id = d.digest_id AND e.model_id = ?
+             WHERE d.status = 'valid' AND e.item_id IS NULL
+             ORDER BY d.updated_at_ms DESC LIMIT ?`,
+          )
+          .all(modelId, rem) as Array<Record<string, unknown>>;
+        for (const r of missingDigests) {
+          items.push({
+            itemKind: 'digest',
+            itemId: String(r['digest_id']),
+            text: `${String(r['topic'] ?? '')} ${String(r['title'] ?? '')} ${String(r['summary'] ?? '')}`.trim(),
+          });
+        }
+      }
+
+      return { items };
     }
 
     case 'retract': {
@@ -2015,6 +3354,9 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
         const changes = Number(res.changes ?? 0);
         if (changes > 0 && ftsKind !== null) {
           conn.deleteFts?.run(ftsKind, id);
+          if (ftsKind === 'fact' || ftsKind === 'episode') {
+            conn.deleteEmbedding.run(ftsKind, id);
+          }
         }
         conn.db.exec('COMMIT');
         // 区分「id 打错了」与「本来就已撤回」——
@@ -2153,6 +3495,8 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
         'facts',
         'episodes',
         'profile_kv',
+        'memory_digests',
+        'memory_embeddings',
         'reflection_experiments',
         'reflection_trials',
         'reflection_experiment_refs',
@@ -2178,6 +3522,7 @@ function dispatch(conn: OwnerConnection, method: unknown, args: unknown): unknow
         ownerInDb: String(ownerRow?.owner_id ?? ''),
         fts5Enabled: conn.fts5Enabled,
         ftsCount,
+        embeddingsCount: counts['memory_embeddings'] ?? 0,
         counts,
         factCount: counts['facts'] ?? 0,
       };

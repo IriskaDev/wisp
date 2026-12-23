@@ -48,9 +48,10 @@
   },
   "dependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
+    "@types/ws": "^8.18.2",
     "@wisp/play-api": "*",
     "@wisp/plugin-api": "*",
-    "@types/ws": "^8.18.2",
+    "onnxruntime-node": "^1.31.1",
     "ws": "^8.23.0"
   }
 }

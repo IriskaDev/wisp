@@ -33,7 +33,7 @@ const PERSONA = {
   files: {
     'IDENTITY.md': '我是 A。\n',
     'SPEECH_STYLE.md': '说话简短。\n',
-    'CONDUCT.md': '守规矩。\n',
+    'SAFETY.md': '守规矩。\n',
     'RELATIONSHIPS.md': '与老师。\n',
   },
   fingerprint: `sha256:${'0'.repeat(64)}`,

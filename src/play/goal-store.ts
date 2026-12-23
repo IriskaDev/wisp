@@ -793,6 +793,100 @@ export class PlayGoalStore {
     return this.#records.get(keyOf(entityId, pluginId))?.state ?? null;
   }
 
+  /** 列出全部未完成活跃目标快照（供重启衔接持久化使用）。 */
+  listActiveSnapshots(): readonly {
+    readonly entityId: string;
+    readonly pluginId: string;
+    readonly goal: PlayGoalState;
+  }[] {
+    const out: Array<{
+      readonly entityId: string;
+      readonly pluginId: string;
+      readonly goal: PlayGoalState;
+    }> = [];
+    for (const rec of this.#records.values()) {
+      if (isPlayGoalCompleted(rec.state)) continue;
+      out.push({
+        entityId: rec.entityId,
+        pluginId: rec.pluginId,
+        goal: rec.state,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 恢复上次重启/异常中断前保存的未完成目标快照。
+   * `bodyId` 置为 `null`，待新会话 `onBodyBound` 提交时由 `reconcileBoundBody` 自动补绑；
+   * `updatedAtMs` 刷新至 `nowMs`，避免离线时长直接触发陈旧阈值。
+   */
+  restoreSnapshot(
+    entityId: string,
+    pluginId: string,
+    snapshot: PlayGoalState,
+    nowMs = this.#now(),
+  ): PlayGoalState | null {
+    const validEntity = validateKeyPart(entityId, 'entityId');
+    const validPlugin = validateKeyPart(pluginId, 'pluginId');
+    if (
+      snapshot === null ||
+      snapshot === undefined ||
+      typeof snapshot !== 'object' ||
+      typeof snapshot.goalId !== 'string' ||
+      snapshot.goalId.trim() === '' ||
+      typeof snapshot.title !== 'string' ||
+      snapshot.title.trim() === '' ||
+      !Array.isArray(snapshot.steps) ||
+      isPlayGoalCompleted(snapshot)
+    ) {
+      return null;
+    }
+
+    const clonedSteps: PlayGoalStep[] = snapshot.steps.map((s) =>
+      Object.freeze({
+        id: s.id,
+        label: s.label,
+        status: s.status,
+      }),
+    );
+    const clonedParents: PlayGoalParentFrame[] | undefined =
+      Array.isArray(snapshot.parentStack) && snapshot.parentStack.length > 0
+        ? snapshot.parentStack.map((frame) =>
+            Object.freeze({
+              goalId: frame.goalId,
+              title: frame.title,
+              source: frame.source,
+              steps: Object.freeze(
+                frame.steps.map((s: PlayGoalStep) =>
+                  Object.freeze({ id: s.id, label: s.label, status: s.status }),
+                ),
+              ),
+              blocker: frame.blocker,
+              updatedAtMs: nowMs,
+              ...(frame.resumeReason !== undefined ? { resumeReason: frame.resumeReason } : {}),
+            }),
+          )
+        : undefined;
+
+    const restored: PlayGoalState = Object.freeze({
+      goalId: snapshot.goalId,
+      title: snapshot.title,
+      source: snapshot.source,
+      steps: Object.freeze(clonedSteps),
+      blocker: snapshot.blocker,
+      updatedAtMs: nowMs,
+      ...(clonedParents !== undefined ? { parentStack: Object.freeze(clonedParents) } : {}),
+    });
+
+    this.#records.set(keyOf(validEntity, validPlugin), {
+      entityId: validEntity,
+      pluginId: validPlugin,
+      bodyId: null,
+      state: restored,
+    });
+    return restored;
+  }
+
   /**
    * 身体绑定正式提交后的目标对账：
    *   - 驱逐属于旧 `bodyId` 的残留目标；

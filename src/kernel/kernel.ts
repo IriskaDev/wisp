@@ -61,9 +61,10 @@ import {
   createDefaultProtocolRegistry,
   type LlmProtocolRegistry,
 } from '../provider/protocol-registry.js';
-import { MemoryProvisioner, MemoryStore } from '../memory/index.js';
+import { MemoryProvisioner, MemoryStore, type MemoryEmbedder } from '../memory/index.js';
 import { GlobalScheduler } from '../scheduler/index.js';
 import { ExperimentRecorder } from '../telemetry/index.js';
+import { LiveTraceHub } from '../telemetry/live-trace.js';
 import { ActionArbiter, TestActionSink } from '../entity/arbiter.js';
 import { EntityManager, type EntityUpdateResult } from '../entity/index.js';
 import type { EntityConfig } from '../entity/schema.js';
@@ -97,6 +98,8 @@ import memoryPlugin from '../builtin-plugins/memory/index.js';
 import silencePlugin from '../builtin-plugins/silence/index.js';
 import uiChannelPlugin from '../builtin-plugins/ui-channel/index.js';
 import peerChatPlugin from '../builtin-plugins/peer-chat/index.js';
+import groupChatPlugin, { type GroupChatService } from '../builtin-plugins/group-chat/index.js';
+import companionAutonomyPlugin from '../builtin-plugins/companion-autonomy/index.js';
 import computePlugin from '../builtin-plugins/compute/index.js';
 import reflectionPlugin from '../builtin-plugins/reflection/index.js';
 import vfsPlugin from '../builtin-plugins/vfs/index.js';
@@ -132,6 +135,10 @@ export interface KernelOptions {
    * 用途：回归测试里「慢响应必须被 deadline 截断」的用例无需硬等 10s。
    */
   readonly probeDeadlineMs?: number;
+  /** 可选：显式开启/关闭本地 ONNX 记忆向量引擎（默认在真实运行态 `useHttpGateway && !testMode` 开启）。 */
+  readonly enableLocalEmbeddings?: boolean;
+  /** 可选（测试/扩展用）：直接注入自定义记忆向量引擎。 */
+  readonly memoryEmbedder?: MemoryEmbedder | null;
 }
 
 export type KernelPhase =
@@ -229,6 +236,7 @@ export class Kernel {
   #arbiter: ActionArbiter | null = null;
   #sink: TestActionSink | null = null;
   #recorder: ExperimentRecorder | null = null;
+  #liveTrace: LiveTraceHub | null = null;
   #faults: FaultController | null = null;
   #world: WorldIngressStub | null = null;
   #peer: PeerIngressStub | null = null;
@@ -242,6 +250,19 @@ export class Kernel {
   #prompts: PromptRegistryService | null = null;
   #loopRunner: EntityLoopRunner | null = null;
   #pluginSecretRefsProvider: (() => Iterable<string>) | null = null;
+  #isEntityInPlayFn: (entityId: string) => boolean = () => false;
+  #getEntityWorldLabelFn: (entityId: string) => string | null = () => null;
+  #groupChatService: GroupChatService | null = null;
+
+  /** 注册当前实体是否正在游戏会话内的同步查询器（由装配层接入 PlayBroker）。 */
+  setPlaySessionChecker(checker: (entityId: string) => boolean): void {
+    this.#isEntityInPlayFn = checker;
+  }
+
+  /** 注册当前实体所在游戏世界展示名的同步查询器（由装配层接入 PlayBroker）。 */
+  setPlayWorldLabelResolver(resolver: (entityId: string) => string | null): void {
+    this.#getEntityWorldLabelFn = resolver;
+  }
   #pluginSecretAuthorize: ((namespace: string, ref: string) => boolean) | null = null;
   /** 密钥/配置权限适配器（与 ProviderService 共用同一份实现）。 */
   readonly #secretAdapter = createSecretPermissionAdapter();
@@ -347,6 +368,13 @@ export class Kernel {
       throw new WispError('KERNEL_NOT_READY', 'EntityLoopRunner 尚未装配');
     }
     return this.#loopRunner;
+  }
+
+  get liveTrace(): LiveTraceHub {
+    if (this.#liveTrace === null) {
+      throw new WispError('KERNEL_NOT_READY', 'LiveTraceHub 尚未装配');
+    }
+    return this.#liveTrace;
   }
 
   /** 注册外部插件活跃密钥引用提供器（保护插件密钥不被提供商 GC 误删）。 */
@@ -601,7 +629,15 @@ export class Kernel {
       }
 
       // ---- 4. memory worker + 探针 + 实体加载 ----
-      const store = new MemoryStore();
+      const enableLocalEmbeddings =
+        this.#options.enableLocalEmbeddings ??
+        (this.#options.useHttpGateway === true && this.#options.testMode !== true);
+      const store = new MemoryStore({
+        dataDir: this.#dataDir,
+        ...(this.#options.memoryEmbedder !== undefined
+          ? { embedder: this.#options.memoryEmbedder }
+          : { enableLocalEmbeddings }),
+      });
       this.#memoryStore = store;
       cleanup.push(async () => {
         await store.stop();
@@ -631,6 +667,8 @@ export class Kernel {
       });
       this.#entities = entityManager;
       await entityManager.loadRegistered();
+      // 非阻塞后台预热本地 ONNX 向量模型，并为既有实体的存量记忆异步补建向量索引
+      void store.warmupEmbeddings().catch(() => undefined);
       cleanup.push(async () => {
         await entityManager.closeAll();
         this.#entities = null;
@@ -727,7 +765,18 @@ export class Kernel {
         canRecordEntity: (entityId: string) => this.#state.entities[entityId] !== undefined,
       });
       this.#recorder = recorder;
+      const liveTrace = new LiveTraceHub({
+        dataDir: this.#dataDir,
+        // 与 ExperimentRecorder 同一守卫：已 `purge` 的实体不得再触发目录重建
+        canPersistEntity: (entityId: string) => this.#state.entities[entityId] !== undefined,
+      });
+      this.#liveTrace = liveTrace;
+      // 启动期静默恢复各已注册实体的持久化思考历史（缺失/损坏 fail-open）
+      await liveTrace.hydrateEntities(entityManager.list().map((rt) => rt.config.id));
       cleanup.push(async () => {
+        await liveTrace.flushPersistence();
+        liveTrace.dispose();
+        this.#liveTrace = null;
         await recorder.flush();
         this.#recorder = null;
       });
@@ -823,7 +872,30 @@ export class Kernel {
       cordisHost.rootCtx.plugin(memoryPlugin);
       cordisHost.rootCtx.plugin(silencePlugin);
       cordisHost.rootCtx.plugin(uiChannelPlugin);
-      cordisHost.rootCtx.plugin(peerChatPlugin);
+      cordisHost.rootCtx.plugin(peerChatPlugin, {
+        maxConsecutiveReplies: this.#options.testMode === true ? 1 : 8,
+        ...(this.#options.testMode === true ? { replyDelayMs: 0 } : {}),
+        getEntityWorldLabel: (entityId: string) => this.#getEntityWorldLabelFn(entityId),
+        isEntityActive: (entityId: string) => this.#state.entities[entityId]?.status === 'active',
+      });
+      cordisHost.rootCtx.plugin(groupChatPlugin, {
+        dataDir: this.#dataDir,
+        ...(this.#options.testMode === true ? { interTurnDelayMs: 50 } : {}),
+        isEntityInPlay: (entityId: string) => this.#isEntityInPlayFn(entityId),
+        isEntityActive: (entityId: string) => this.#state.entities[entityId]?.status === 'active',
+        getEntityDisplayName: (entityId: string) =>
+          this.#entities?.get(entityId)?.config.displayName ?? null,
+        onReady: (svc: GroupChatService) => {
+          this.#groupChatService = svc;
+        },
+      });
+      cordisHost.rootCtx.plugin(companionAutonomyPlugin, {
+        dataDir: this.#dataDir,
+        isEntityInPlay: (entityId: string) => this.#isEntityInPlayFn(entityId),
+        isEntityActive: (entityId: string) => this.#state.entities[entityId]?.status === 'active',
+        isMainLoopBusy: (entityId: string) => this.#loopRunner?.isLoopBusy(entityId, 'main') ?? false,
+        getGroupChatService: () => this.#groupChatService,
+      });
       cordisHost.rootCtx.plugin(computePlugin);
       cordisHost.rootCtx.plugin(reflectionPlugin);
       cordisHost.rootCtx.plugin(vfsPlugin);
@@ -879,11 +951,13 @@ export class Kernel {
         maxInputTokens: this.requirePolicy().request.maxInputTokens,
         resolveContextWindow: (input) => this.resolveEntityContextWindow(input),
         recorder,
+        liveTrace,
         faults: this.#faults,
         assemblyOrder: personaConfig.assemblyOrder as never,
         systemConstraintsVersion: personaConfig.systemConstraintsVersion,
         assemblyOrderVersion: personaConfig.assemblyOrderVersion,
         bootId: this.#bootId,
+        playSessionWindow: true,
         // 每步都问一次：任务书要求热切换在**下一步**就生效，不是下一轮回合。
         shouldCaptureReasoning: () => this.isCaptureReasoningEnabled(),
         onError: (err, where) => {
@@ -1698,11 +1772,14 @@ export class Kernel {
     );
 
     await this.#settleDetach(entityId);
+    await this.#liveTrace?.flushEntityPersistence(entityId);
 
     const manager = this.entityManager();
     const result = await manager.purge(entityId);
     this.#actors.delete(entityId);
     this.#pendingDetaches.delete(entityId);
+    this.#liveTrace?.clearEntity(entityId);
+    await this.#groupChatService?.removeMember(entityId).catch(() => undefined);
     return result;
   }
 

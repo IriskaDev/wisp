@@ -60,10 +60,16 @@ import {
   validateGoalKeyPart,
 } from '../../play/goal-store.js';
 import { UserPresence } from '../../play/presence.js';
+import {
+  renderRestartHandoffContext,
+  type PlayRestartHandoffEntry,
+  type PlayRestartHandoffStore,
+} from '../../play/restart-handoff.js';
 import { PlaySaveStore } from '../../play/save-store.js';
 import { judgeSighting } from '../../play/sighting.js';
 import { StateSlotStore } from '../../play/state-slot-store.js';
 import { UserProfile as UserProfileStore } from '../../play/user-profile.js';
+import { WorldBoardStore } from '../../play/world-board.js';
 import {
   WorldNotesError,
   WorldNotesStore,
@@ -81,6 +87,8 @@ import {
   PLAY_PLAYBOOK_INDEX_CONTEXT_ORDER,
   PLAY_SITUATION_CONTEXT_NAME,
   PLAY_SITUATION_CONTEXT_ORDER,
+  PLAY_WORLD_BOARD_CONTEXT_NAME,
+  PLAY_WORLD_BOARD_CONTEXT_ORDER,
   registerPlayAutonomyPromptContexts,
   registerPlayPromptContext,
   renderPlayGoalContext,
@@ -93,6 +101,7 @@ import {
   PLAY_READ_ACTION_LOG_TOOL,
   PLAY_SET_GOAL_TOOL,
   PLAY_UPDATE_GOAL_TOOL,
+  PLAY_WORLD_BOARD_TOOL,
   PLAY_WORLD_NOTES_DELETE_TOOL,
   PLAY_WORLD_NOTES_GET_TOOL,
   PLAY_WORLD_NOTES_QUERY_TOOL,
@@ -119,6 +128,12 @@ export interface PlayPluginConfig {
   readonly playbookIndexTimeoutMs?: number;
   /** Optional `WorldNotesStore` override; pass `null` to disable world-notes rendering. */
   readonly worldNotesStore?: WorldNotesStore | null;
+  /** Optional `WorldBoardStore` override; pass `null` to disable shared world-board tools & context. */
+  readonly worldBoardStore?: WorldBoardStore | null;
+  /** Optional `PlayRestartHandoffStore` for restoring unfinished goals & handoff snippets across restarts. */
+  readonly restartHandoffStore?: PlayRestartHandoffStore | null;
+  /** Optional predicate indicating kernel shutdown is in progress (skips clearing handoff on forced leave). */
+  readonly isShuttingDown?: () => boolean;
   /** Optional soft-stale threshold (ms) for `source: 'player'` goals (defaults to 15 minutes). */
   readonly goalStaleMs?: number;
   /** Optional configuration overrides for `PlayAutonomyScheduler`. */
@@ -131,6 +146,8 @@ export interface PlayPluginConfig {
   readonly onSessionEnd?: (event: PlaySessionEndEvent) => void;
   /** Optional hook receiving the instantiated `PlayBroker` (e.g. for startup save restore). */
   readonly onBrokerReady?: (broker: PlayBroker) => void;
+  /** Optional hook receiving the instantiated `PlayGoalStore` (e.g. for shutdown snapshot flush). */
+  readonly onGoalsReady?: (goals: PlayGoalStore) => void;
   /** Optional hook receiving the instantiated `PlayAutonomyScheduler`. */
   readonly onAutonomySchedulerReady?: (scheduler: PlayAutonomyScheduler) => void;
 }
@@ -284,6 +301,10 @@ export class PlayServiceProvider extends Service implements PlayService {
 
   situationOf(entityId: string): Promise<PlaySituation> {
     return this._deps.broker.situationOf(entityId);
+  }
+
+  isInPlaySession(entityId: string): boolean {
+    return this._deps.broker.activeWorldOf(entityId) !== null;
   }
 
   async recordSighting(input: {
@@ -588,6 +609,9 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
     now,
     ...(config.goalStaleMs !== undefined ? { staleThresholdMs: config.goalStaleMs } : {}),
   });
+  config.onGoalsReady?.(goals);
+  const restartHandoffStore = config.restartHandoffStore ?? null;
+  const activeHandoffByEntity = new Map<string, PlayRestartHandoffEntry>();
   const saves = new PlaySaveStore({ dataDir, now: nowIso });
   const presence = new UserPresence({
     dataDir,
@@ -600,6 +624,10 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
     config.worldNotesStore === undefined
       ? new WorldNotesStore({ dataDir, now })
       : config.worldNotesStore;
+  const worldBoardStore =
+    config.worldBoardStore === undefined
+      ? new WorldBoardStore({ dataDir, now })
+      : config.worldBoardStore;
 
   const userAccounts = new Map<string, string>();
   let userAccountsTail: Promise<void> = Promise.resolve();
@@ -703,11 +731,33 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
     ...(config.entityDeleting === undefined ? {} : { entityDeleting: config.entityDeleting }),
     onSessionStart: async (event) => {
       goals.clearEntity(event.entityId);
+      activeHandoffByEntity.delete(event.entityId);
+      if (restartHandoffStore !== null) {
+        const restored = restartHandoffStore.consumeHandoffForSession(
+          event.entityId,
+          event.pluginId,
+          event.worldKey,
+          now(),
+        );
+        if (restored !== null) {
+          if (restored.pendingGoal !== null) {
+            goals.restoreSnapshot(event.entityId, event.pluginId, restored.pendingGoal, now());
+          }
+          if (restored.pendingGoal !== null || restored.recentSnippets.length > 0) {
+            activeHandoffByEntity.set(event.entityId, restored);
+          }
+        }
+      }
       try {
         await userAccountsTail.catch(() => undefined);
         if (worldNotesStore !== null) {
           await worldNotesStore
             .preload(event.entityId, event.saveKey, event.worldKey)
+            .catch(() => undefined);
+        }
+        if (worldBoardStore !== null) {
+          await worldBoardStore
+            .preload(event.pluginId, event.worldKey)
             .catch(() => undefined);
         }
         await config.onSessionStart?.(event);
@@ -729,6 +779,7 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
     },
     onSessionAbort: (entityId) => {
       goals.clearEntity(entityId);
+      activeHandoffByEntity.delete(entityId);
       autonomyScheduler.onSessionEnd(entityId);
       config.onSessionAbort?.(entityId);
     },
@@ -736,6 +787,10 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
       stateSlots.clearByPlugin(event.entityId, event.pluginId, event.bodyId ?? undefined);
       actionLogs.clearByPlugin(event.entityId, event.pluginId, event.bodyId ?? undefined);
       goals.clearByPlugin(event.entityId, event.pluginId, event.bodyId ?? undefined);
+      activeHandoffByEntity.delete(event.entityId);
+      if (config.isShuttingDown?.() !== true && event.trigger === 'leave') {
+        restartHandoffStore?.clearWorld(event.entityId, event.pluginId, event.worldKey);
+      }
       autonomyScheduler.onSessionEnd(event.entityId, event.pluginId);
       config.onSessionEnd?.(event);
     },
@@ -790,6 +845,7 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
       stateSlots.clearAll();
       actionLogs.clearAll();
       goals.clearAll();
+      activeHandoffByEntity.clear();
       adapterRegistry.dispose();
     };
   }, `${name}:adapter-wiring`);
@@ -809,27 +865,13 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
         stateSlots.clearEntity(scope.entityId);
         actionLogs.clearEntity(scope.entityId);
         goals.clearEntity(scope.entityId);
+        activeHandoffByEntity.delete(scope.entityId);
         worldNotesStore?.clearCacheForEntity(scope.entityId);
         autonomyScheduler.onEntityDetached(scope.entityId);
         return broker.detachDeletingEntity(scope.entityId).catch(() => undefined);
       };
     });
   }, `${name}:entity-cleanup`);
-
-  const deepThinkTurns = new Set<string>();
-  const highStepsByTurn = new Map<string, number>();
-
-  const EFFORT_RANK: Readonly<Record<ReasoningEffort, number>> = {
-    none: 0,
-    low: 1,
-    medium: 2,
-    high: 3,
-    max: 4,
-  };
-  const capReasoningEffort = (
-    desired: ReasoningEffort,
-    ceiling: ReasoningEffort,
-  ): ReasoningEffort => (EFFORT_RANK[desired] <= EFFORT_RANK[ceiling] ? desired : ceiling);
 
   const isUrgentStepInLikeTrigger = (t: StepPreLlmState['trigger']): boolean => {
     const rawPriority = t.meta['priority'];
@@ -846,68 +888,36 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
     );
   };
 
-  const prevStepRequestedComplexAnalysis = (stepState: StepPreLlmState): boolean => {
-    for (let i = stepState.messages.length - 1; i >= 0; i -= 1) {
-      const m = stepState.messages[i];
-      if (!m || m.role !== 'assistant' || !Array.isArray(m.toolCalls) || m.toolCalls.length === 0) {
-        continue;
-      }
-      return m.toolCalls.some((tc) => tc.name === 'run_js');
-    }
-    return false;
-  };
-
-  const resolveAdaptiveReasoningEffort = (
+  /**
+   * 透明解析在场回合的思考强度（绝不做隐式黑盒降级）：
+   *   - 桌面主聊天（`ui-user`）：始终严格遵循伙伴主设置 `reasoningEffort`；
+   *   - 快速反应（紧急中断 / 自主巡检首步 / 仅发言收束步）：优先读 `reasoningEffortQuick`，未设则跟随主设置；
+   *   - 世界游玩（常规游戏内对话与观察）：优先读 `reasoningEffortWorld`，未设则跟随主设置。
+   */
+  const resolveExplicitPlayReasoningEffort = (
     stepState: StepPreLlmState,
-    ceiling: ReasoningEffort,
-    activePluginId: string,
-  ): ReasoningEffort => {
-    const triggers = [stepState.trigger, ...(stepState.absorbedTriggers ?? [])];
-    if (triggers.some((t) => isUrgentStepInLikeTrigger(t))) {
-      return capReasoningEffort('low', ceiling);
+  ): ReasoningEffort | null => {
+    const params = stepState.scope.config.model.params;
+    const base = params.reasoningEffort ?? null;
+    if (stepState.trigger.sourceKind === 'ui-user') {
+      return base;
     }
+    const triggers = [stepState.trigger, ...(stepState.absorbedTriggers ?? [])];
     const isWrapUpOnly =
       stepState.step > 0 &&
       (stepState.tools.length === 0 ||
         stepState.tools.every((t) => t.name.endsWith('_say') || t.name === 'stay_silent'));
-    if (isWrapUpOnly) {
-      return capReasoningEffort('low', ceiling);
-    }
+    const isQuickScene =
+      triggers.some((t) => isUrgentStepInLikeTrigger(t)) ||
+      isWrapUpOnly ||
+      ((stepState.trigger.sourceKind === 'schedule' ||
+        autonomyScheduler.isAuthorizedTurn(stepState.turnId)) &&
+        stepState.step === 0);
 
-    let wantsDeep =
-      (stepState.trigger.sourceKind === 'ui-user' && stepState.step === 0) ||
-      deepThinkTurns.has(stepState.turnId) ||
-      (stepState.step > 0 && prevStepRequestedComplexAnalysis(stepState));
-    if (!wantsDeep && stepState.step === 0) {
-      try {
-        if (actionLogs.getFailureStreaks(stepState.scope.entityId, activePluginId, 2).length > 0) {
-          wantsDeep = true;
-        }
-      } catch {
-        /* ignore action log read errors */
-      }
+    if (isQuickScene) {
+      return params.reasoningEffortQuick ?? base;
     }
-
-    if (wantsDeep) {
-      const usedHigh = highStepsByTurn.get(stepState.turnId) ?? 0;
-      if (usedHigh < 2) {
-        if (highStepsByTurn.size >= 128) {
-          const oldest = highStepsByTurn.keys().next().value;
-          if (oldest !== undefined) highStepsByTurn.delete(oldest);
-        }
-        highStepsByTurn.set(stepState.turnId, usedHigh + 1);
-        return ceiling;
-      }
-      return capReasoningEffort('medium', ceiling);
-    }
-
-    if (
-      stepState.trigger.sourceKind === 'schedule' ||
-      autonomyScheduler.isAuthorizedTurn(stepState.turnId)
-    ) {
-      return capReasoningEffort(stepState.step === 0 ? 'low' : 'medium', ceiling);
-    }
-    return capReasoningEffort('medium', ceiling);
+    return params.reasoningEffortWorld ?? base;
   };
 
   // Wire Cordis loop & gate hooks for autonomy admission, fast-model override, and anti-collision reset.
@@ -926,6 +936,12 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
     const enrichInWorldTriggerMeta = (
       preState: Parameters<Parameters<typeof ctx.on<'agent/pre-turn'>>[1]>[0],
     ): void => {
+      if (
+        preState.trigger.meta['inWorldSession'] === false ||
+        preState.trigger.meta['channel'] === 'group'
+      ) {
+        return;
+      }
       const active = broker.activeWorldOf(preState.scope.entityId);
       if (active === null) return;
       const adapter = adapterRegistry.getAdapter(active.pluginId);
@@ -959,9 +975,15 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
       const needsStepBudgetBoost =
         (isTaskFinishedWake || hasUnfinishedGoalOnObs) &&
         preState.trigger.maxStepsPerTurn < targetObsSteps;
+      const allTriggersForMeta = [preState.trigger, ...(preState.absorbedTriggers ?? [])];
+      const isHumanPlayerTrigger = allTriggersForMeta.some(
+        (t) => t.sourceKind === 'external' && isPlayerActor(active.pluginId, t.sourceActorId),
+      );
       const nextMeta: Record<string, Json> = {
         ...preState.trigger.meta,
         inWorldSession: true,
+        playSessionKey: `${active.pluginId}:${active.worldKey}:${active.bodyId ?? 'unbound'}`,
+        ...(isHumanPlayerTrigger ? { isHumanPlayerTrigger: true } : {}),
         ...(needDisableRecent ? { includeRecentChat: false } : {}),
         ...(needPlayDialogue ? { includeRecentPlayDialogue: true } : {}),
         ...(speechToolName !== null ? { activeSpeechToolName: speechToolName } : {}),
@@ -1031,20 +1053,12 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
           stepState.step > 0,
         );
       }
-      const activeInWorld = broker.activeWorldOf(stepState.scope.entityId);
-      const ceiling = stepState.scope.config.model.params.reasoningEffort;
-      if (
-        !stepState.abort &&
-        activeInWorld !== null &&
-        ceiling !== undefined &&
-        ceiling !== null &&
-        ceiling !== 'none'
-      ) {
-        stepState.reasoningEffort = resolveAdaptiveReasoningEffort(
-          stepState,
-          ceiling,
-          activeInWorld.pluginId,
-        );
+      const isGroupOrNonWorld =
+        stepState.trigger.meta['inWorldSession'] === false ||
+        stepState.trigger.meta['channel'] === 'group';
+      const activeInWorld = isGroupOrNonWorld ? null : broker.activeWorldOf(stepState.scope.entityId);
+      if (!stepState.abort && activeInWorld !== null) {
+        stepState.reasoningEffort = resolveExplicitPlayReasoningEffort(stepState);
       }
       const maxSteps = stepState.trigger.maxStepsPerTurn;
       if (
@@ -1067,21 +1081,11 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
           nextMessages.push({ role: 'user', content: nudge });
         }
         stepState.messages = nextMessages;
-        if (
-          ceiling !== undefined &&
-          ceiling !== null &&
-          ceiling !== 'none' &&
-          EFFORT_RANK[stepState.reasoningEffort ?? ceiling] > EFFORT_RANK['medium']
-        ) {
-          stepState.reasoningEffort = capReasoningEffort('medium', ceiling);
-        }
       }
       return stepState;
     });
     const unsubTurnCommit = ctx.on('turn/commit', (commitState) => {
       if (commitState.loopKind !== 'main') return commitState;
-      deepThinkTurns.delete(commitState.turnId);
-      highStepsByTurn.delete(commitState.turnId);
       const active = broker.activeWorldOf(commitState.scope.entityId);
       if (active === null) return commitState;
       const tagInWorld = (t: typeof commitState.trigger): typeof commitState.trigger => {
@@ -1138,22 +1142,17 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
         actionLogs,
         goals,
         worldNotesStore,
+        worldBoardStore,
+        entityDisplayName: (entityId) => ctx.entities.get(entityId)?.config.displayName ?? null,
         now,
         isPlayerTrigger: (pluginId, trigger) =>
           trigger.sourceKind === 'external' &&
           isPlayerActor(pluginId, trigger.sourceActorId),
-        onDeepThinkRequested: (_entityId, turnId) => {
-          if (deepThinkTurns.size >= 128) {
-            const oldest = deepThinkTurns.values().next().value;
-            if (oldest !== undefined) deepThinkTurns.delete(oldest);
-          }
-          deepThinkTurns.add(turnId);
-        },
       }),
     `${name}:tools`,
   );
 
-  // Contribute dynamic prompt contexts (`play-situation`, `play-goal`, `play-playbook-index`, `play-action-recent`, `play-autonomy-guidance`).
+  // Contribute dynamic prompt contexts (`play-situation`, `play-goal`, `play-playbook-index`, `play-world-board`, `play-action-recent`, `play-autonomy-guidance`).
   ctx.effect(
     () => registerPlayPromptContext(ctx, broker, worldNotesStore, adapterRegistry),
     `${name}:prompt-context`,
@@ -1167,6 +1166,7 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
         autonomyScheduler,
         goals,
         worldNotesStore,
+        worldBoardStore,
         now,
         ...(config.playbookIndexTimeoutMs === undefined
           ? {}
@@ -1177,6 +1177,36 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
       }),
     `${name}:autonomy-prompt-context`,
   );
+  if (restartHandoffStore !== null) {
+    ctx.effect(
+      () =>
+        ctx.prompts.context({
+          name: 'play-restart-handoff',
+          order: 42,
+          loops: ['main'],
+          render(scope, trigger): string | null {
+            if (trigger.meta['channel'] === 'group' || trigger.sourceKind === 'peer') {
+              return null;
+            }
+            const active = broker.activeWorldOf(scope.entityId);
+            if (active === null || active.bodyId === null) return null;
+            if (!adapterRegistry.verifyStateBinding(scope.entityId, active.pluginId, active.bodyId).ok) {
+              return null;
+            }
+            const entry = activeHandoffByEntity.get(scope.entityId);
+            if (
+              entry === undefined ||
+              entry.pluginId !== active.pluginId ||
+              entry.worldKey !== active.worldKey
+            ) {
+              return null;
+            }
+            return renderRestartHandoffContext(entry);
+          },
+        }),
+      `${name}:restart-handoff-context`,
+    );
+  }
 
   // Register full `play.*` control-plane RPC surface (auto-unregisters on plugin disposal).
   ctx.effect(
@@ -1238,6 +1268,25 @@ export {
 } from '../../play/goal-store.js';
 export { WorldNotesError } from '../../play/world-notes.js';
 export {
+  WorldBoardStore,
+  MAX_WORLD_BOARD_ACTIVE_ITEMS,
+  MAX_WORLD_BOARD_DONE_ITEMS,
+  MAX_WORLD_BOARD_ENV_TOKENS,
+  MAX_WORLD_BOARD_FULL_LIST_TOKENS,
+  MAX_WORLD_BOARD_PROJECT_HINT_TOKENS,
+  WORLD_BOARD_MILESTONE_MAX_CHARS,
+  WORLD_BOARD_NOTE_MAX_CHARS,
+  WORLD_BOARD_SCHEMA_VERSION,
+  WORLD_BOARD_TITLE_MAX_CHARS,
+  type WorldBoardItem,
+  type WorldBoardItemKind,
+  type WorldBoardItemSource,
+  type WorldBoardItemStatus,
+  type WorldBoardMilestone,
+  type WorldBoardMutationResult,
+  type WorldBoardStoreOptions,
+} from '../../play/world-board.js';
+export {
   DEFAULT_PLAY_AUTONOMY_CONFIG,
   PlayAutonomyScheduler,
   type PlayAutonomyConfig,
@@ -1262,6 +1311,7 @@ export {
   PLAY_READ_ACTION_LOG_TOOL,
   PLAY_SET_GOAL_TOOL,
   PLAY_UPDATE_GOAL_TOOL,
+  PLAY_WORLD_BOARD_TOOL,
   PLAY_WORLD_NOTES_DELETE_TOOL,
   PLAY_WORLD_NOTES_GET_TOOL,
   PLAY_WORLD_NOTES_QUERY_TOOL,
@@ -1279,6 +1329,8 @@ export {
   type PlaySetGoalResult,
   type PlayUpdateGoalArgs,
   type PlayUpdateGoalResult,
+  type PlayWorldBoardArgs,
+  type PlayWorldBoardResult,
   type PlayWorldNotesDeleteArgs,
   type PlayWorldNotesDeleteResult,
   type PlayWorldNotesGetArgs,
@@ -1300,6 +1352,8 @@ export {
   PLAY_PLAYBOOK_INDEX_CONTEXT_ORDER,
   PLAY_SITUATION_CONTEXT_NAME,
   PLAY_SITUATION_CONTEXT_ORDER,
+  PLAY_WORLD_BOARD_CONTEXT_NAME,
+  PLAY_WORLD_BOARD_CONTEXT_ORDER,
   registerPlayAutonomyPromptContexts,
   registerPlayPromptContext,
   renderPlayGoalContext,

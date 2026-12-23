@@ -227,12 +227,12 @@ async function createFullHarness(options = {}) {
       persona: {
         files: {
           'IDENTITY.md': `我是${displayName}。`,
-          'CONDUCT.md': '遇到阻塞先排查替代手段。',
+          'SAFETY.md': '遇到阻塞先排查替代手段。',
           'SPEECH_STYLE.md': '简明清晰。',
           'RELATIONSHIPS.md': '用户是长期搭档。',
         },
         fingerprint: `sha256:${'e'.repeat(64)}`,
-        bytes: { 'IDENTITY.md': 24, 'CONDUCT.md': 36, 'SPEECH_STYLE.md': 15, 'RELATIONSHIPS.md': 27 },
+        bytes: { 'IDENTITY.md': 24, 'SAFETY.md': 36, 'SPEECH_STYLE.md': 15, 'RELATIONSHIPS.md': 27 },
       },
       config: {
         schemaVersion: 1,

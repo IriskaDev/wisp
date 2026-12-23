@@ -34,12 +34,20 @@ const CH = {
   // 回收站：恢复 / 彻底删除。两条独立通道，语义与 mark-deleting 各不相同。
   entityRestore: 'wisp:entity:restore',
   entityPurge: 'wisp:entity:purge',
+  entityAvatarList: 'wisp:entity:avatar-list',
+  entityAvatarPick: 'wisp:entity:avatar-pick',
+  entityAvatarSet: 'wisp:entity:avatar-set',
   userSend: 'wisp:user:send',
   memoryReadRecent: 'wisp:memory:read-recent',
+  chatTracesRecent: 'wisp:chat:traces-recent',
+  chatTraceEvent: 'wisp:chat:trace-event',
+  chatTraceImage: 'wisp:chat:trace-image',
   desktopStatus: 'wisp:desktop:status',
   desktopRestart: 'wisp:desktop:restart',
   // 一体化顶栏主题联动：只传 'light' | 'dark'，配色表在主进程
   desktopSetTitlebarTheme: 'wisp:desktop:set-titlebar-theme',
+  desktopOpenMindWindow: 'wisp:desktop:open-mind-window',
+  desktopSetWindowPin: 'wisp:desktop:set-window-pin',
   kernelHalt: 'wisp:kernel:halt',
   kernelResume: 'wisp:kernel:resume',
   // ---- Phase 2-A：运行监控 ----
@@ -56,6 +64,7 @@ const CH = {
   playPresenceReport: 'wisp:play:presence-report',
   playPresenceClear: 'wisp:play:presence-clear',
   playStatus: 'wisp:play:status',
+  playJoin: 'wisp:play:join',
   playLeave: 'wisp:play:leave',
 
   // ---- 插件管理（Wave 4 T4.2）----
@@ -79,10 +88,21 @@ const CH = {
   memoryOverview: 'wisp:memory:overview',
   memoryRetract: 'wisp:memory:retract',
   memoryFilter: 'wisp:memory:filter',
+  groupList: 'wisp:chat:group-list',
+  groupCreate: 'wisp:chat:group-create',
+  groupUpdate: 'wisp:chat:group-update',
+  groupDelete: 'wisp:chat:group-delete',
+  groupMessages: 'wisp:chat:group-messages',
+  groupSay: 'wisp:chat:group-say',
+  groupNudge: 'wisp:chat:group-nudge',
+  groupEvent: 'wisp:chat:group-event',
+  autonomyGet: 'wisp:chat:autonomy-get',
+  autonomySet: 'wisp:chat:autonomy-set',
+  autonomyTrigger: 'wisp:chat:autonomy-trigger',
 };
 
 /** 只允许一层的回调；不把 Electron event/sender 传给页面。 */
-function subscribe(callback) {
+function subscribeChannel(channel, callback) {
   if (typeof callback !== 'function') {
     return () => undefined;
   }
@@ -93,13 +113,17 @@ function subscribe(callback) {
       /* 页面回调异常不影响主进程 */
     }
   };
-  ipcRenderer.on(CH.desktopStateEvent, listener);
+  ipcRenderer.on(channel, listener);
   let active = true;
   return () => {
     if (!active) return;
     active = false;
-    ipcRenderer.removeListener(CH.desktopStateEvent, listener);
+    ipcRenderer.removeListener(channel, listener);
   };
+}
+
+function subscribe(callback) {
+  return subscribeChannel(CH.desktopStateEvent, callback);
 }
 
 const wisp = {
@@ -142,6 +166,10 @@ const wisp = {
     // `window.wisp` 顶层恰好 7 个键，开第 8 个命名空间会直接打穿那条不变量。
     restore: (entityId) => ipcRenderer.invoke(CH.entityRestore, { entityId }),
     purge: (entityId) => ipcRenderer.invoke(CH.entityPurge, { entityId }),
+    listAvatars: () => ipcRenderer.invoke(CH.entityAvatarList, {}),
+    pickAvatar: (entityId) =>
+      ipcRenderer.invoke(CH.entityAvatarPick, entityId === undefined ? {} : { entityId }),
+    setAvatar: (entityId, bytes) => ipcRenderer.invoke(CH.entityAvatarSet, { entityId, bytes }),
   },
   // 对话：发消息 + 读该实体的对话记录。两个都只收固定形状的参数，
   // 没有「传任意方法名」的口子。
@@ -185,6 +213,33 @@ const wisp = {
      */
     memoryFilter: (entityId, query) =>
       ipcRenderer.invoke(CH.memoryFilter, { entityId, query }),
+    recentTraces: (entityId, limit) =>
+      ipcRenderer.invoke(
+        CH.chatTracesRecent,
+        limit === undefined ? { entityId } : { entityId, limit },
+      ),
+    traceImage: (entityId, imageId) =>
+      ipcRenderer.invoke(CH.chatTraceImage, { entityId, imageId }),
+    onTrace: (callback) => subscribeChannel(CH.chatTraceEvent, callback),
+    groupList: () => ipcRenderer.invoke(CH.groupList, {}),
+    groupCreate: (input) => ipcRenderer.invoke(CH.groupCreate, input),
+    groupUpdate: (input) => ipcRenderer.invoke(CH.groupUpdate, input),
+    groupDelete: (groupId) => ipcRenderer.invoke(CH.groupDelete, { groupId }),
+    groupMessages: (groupId, limit) =>
+      ipcRenderer.invoke(
+        CH.groupMessages,
+        limit === undefined ? { groupId } : { groupId, limit },
+      ),
+    groupSay: (groupId, text) => ipcRenderer.invoke(CH.groupSay, { groupId, text }),
+    groupNudge: (groupId, hint) =>
+      ipcRenderer.invoke(
+        CH.groupNudge,
+        hint === undefined ? { groupId } : { groupId, hint },
+      ),
+    onGroupEvent: (callback) => subscribeChannel(CH.groupEvent, callback),
+    autonomyGet: (entityId) => ipcRenderer.invoke(CH.autonomyGet, { entityId }),
+    autonomySet: (input) => ipcRenderer.invoke(CH.autonomySet, input),
+    autonomyTrigger: (entityId) => ipcRenderer.invoke(CH.autonomyTrigger, { entityId }),
   },
   desktop: {
     status: () => ipcRenderer.invoke(CH.desktopStatus, {}),
@@ -198,6 +253,12 @@ const wisp = {
      * `U1` / `E7` / `E11` 都要求 `window.wisp` 顶层恰好 7 个键。
      */
     setTitlebarTheme: (theme) => ipcRenderer.invoke(CH.desktopSetTitlebarTheme, { theme }),
+    openMindWindow: (entityId) =>
+      ipcRenderer.invoke(
+        CH.desktopOpenMindWindow,
+        entityId === undefined ? {} : { entityId },
+      ),
+    setWindowPin: (pinned) => ipcRenderer.invoke(CH.desktopSetWindowPin, { pinned }),
   },
   kernel: {
     halt: (reason) => ipcRenderer.invoke(CH.kernelHalt, reason === undefined ? {} : { reason }),
@@ -228,6 +289,11 @@ const wisp = {
     reportPresence: (input) => ipcRenderer.invoke(CH.playPresenceReport, input),
     clearPresence: () => ipcRenderer.invoke(CH.playPresenceClear, {}),
     status: (entityId) => ipcRenderer.invoke(CH.playStatus, { entityId }),
+    join: (entityId, pluginId) =>
+      ipcRenderer.invoke(
+        CH.playJoin,
+        pluginId === undefined ? { entityId } : { entityId, pluginId },
+      ),
     leave: (entityId, reason) =>
       ipcRenderer.invoke(
         CH.playLeave,

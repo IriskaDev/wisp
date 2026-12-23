@@ -18,9 +18,25 @@
 import { APPROX_TOKEN_METER, estimateApproxTokens } from '../kernel/token-meter.js';
 import type { ReasoningEffort } from '../entity/schema.js';
 import type { Usage } from '../kernel/quota-ledger.js';
-import type { LlmCallPurpose } from '@wisp/plugin-api';
+import {
+  llmContentToPlainText,
+  type LlmCallPurpose,
+  type LlmContentPart,
+  type LlmImageMimeType,
+  type LlmImagePart,
+  type LlmStreamDelta,
+  type LlmTextPart,
+} from '@wisp/plugin-api';
 
-export type { ReasoningEffort };
+export { llmContentToPlainText };
+export type {
+  LlmContentPart,
+  LlmImageMimeType,
+  LlmImagePart,
+  LlmStreamDelta,
+  LlmTextPart,
+  ReasoningEffort,
+};
 
 /** 任意 JSON 值（与 `@wisp/plugin-api` 同构）。 */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -36,6 +52,7 @@ export interface ToolSchema {
   readonly name: string;
   readonly description: string;
   readonly parameters: JsonSchema;
+  readonly deferLoading?: boolean;
 }
 
 export interface ToolCall {
@@ -49,13 +66,15 @@ export interface ToolCall {
 
 export type LlmMessage =
   | { readonly role: 'system'; readonly content: string }
-  | { readonly role: 'user'; readonly content: string }
+  | { readonly role: 'user'; readonly content: string | readonly LlmContentPart[] }
   | {
       readonly role: 'assistant';
       readonly content: string;
       readonly toolCalls?: readonly ToolCall[];
       /** 仅在同回合 tool calling 时随 assistant 消息回传，绝不写入长期记忆或跨回合重放。 */
       readonly reasoning?: string;
+      /** 同回合 Anthropic thinking block 签名，仅用于多步续传回放。 */
+      readonly reasoningSignature?: string;
     }
   | {
       readonly role: 'tool';
@@ -64,6 +83,68 @@ export type LlmMessage =
       readonly content: string;
       readonly isError?: boolean;
     };
+
+/** Approximate token cost charged per image part for context budgeting (never raw base64 chars). */
+export const APPROX_TOKENS_PER_IMAGE = 1000;
+
+export function estimateLlmContentApproxTokens(
+  content: string | readonly LlmContentPart[],
+): number {
+  if (typeof content === 'string') return estimateApproxTokens(content);
+  let total = 0;
+  for (const part of content) {
+    if (part.type === 'text') {
+      total += estimateApproxTokens(part.text);
+    } else {
+      total += APPROX_TOKENS_PER_IMAGE;
+    }
+  }
+  return total;
+}
+
+export function isExplicitlyTextOnlyModel(
+  inputModalities: readonly ('text' | 'image')[] | undefined,
+): boolean {
+  return (
+    Array.isArray(inputModalities) &&
+    inputModalities.length > 0 &&
+    !inputModalities.includes('image')
+  );
+}
+
+/**
+ * Downgrade image parts to plain text only when the target model explicitly
+ * advertises text-only `inputModalities` (models with unknown modalities such as
+ * `deepseek-flash` receive native image blocks untouched).
+ */
+export function downgradeImagesForTextOnlyModel(
+  messages: readonly LlmMessage[],
+): readonly LlmMessage[] {
+  let changed = false;
+  const out = messages.map((msg): LlmMessage => {
+    if (msg.role !== 'user' || typeof msg.content === 'string') return msg;
+    const hasImage = msg.content.some((part) => part.type === 'image');
+    if (!hasImage) return msg;
+    changed = true;
+    const lines: string[] = [];
+    for (const part of msg.content) {
+      if (part.type === 'text') {
+        if (part.text !== '') lines.push(part.text);
+      } else {
+        lines.push(
+          part.altText !== undefined && part.altText !== ''
+            ? `[当前模型不支持图像输入：${part.altText}]`
+            : '[当前模型不支持图像输入]',
+        );
+      }
+    }
+    return {
+      role: 'user',
+      content: lines.join('\n'),
+    };
+  });
+  return changed ? out : messages;
+}
 
 export type StubMode = 'respond' | 'ignore' | 'malformed' | 'scripted';
 
@@ -96,6 +177,8 @@ export interface GatewayRequest {
   readonly signal: AbortSignal;
   /** Optional liveness callback invoked when HTTP response headers or non-empty stream chunks arrive. */
   readonly onActivity?: () => void;
+  /** Optional real-time incremental stream observer (reasoning / text / tool-call deltas). */
+  readonly onDelta?: (delta: LlmStreamDelta) => void;
   /**
    * 不透明的会话标识（当前为实体 id）。
    *
@@ -124,6 +207,7 @@ export interface GatewayResult {
    * 空响应判据也不看它（见 `HttpGateway.invoke` 的 `GATEWAY_EMPTY_RESPONSE`）。
    */
   readonly reasoning?: string | null;
+  readonly reasoningSignature?: string | null;
 }
 
 export interface StubScriptItem {
@@ -138,6 +222,7 @@ export interface StubScriptItem {
    * 空响应判定（`text` 为空、`toolCalls` 为空时仍是空响应）。
    */
   readonly reasoning?: string | null;
+  readonly reasoningSignature?: string | null;
 }
 
 export interface StubRecordedRequest {
@@ -414,6 +499,19 @@ export class StubGateway implements Gateway {
             }
           : null;
 
+      if (request.onDelta !== undefined) {
+        try {
+          if (typeof outcome.reasoning === 'string' && outcome.reasoning !== '') {
+            request.onDelta({ kind: 'reasoning', text: outcome.reasoning });
+          }
+          if (outcome.text !== '') {
+            request.onDelta({ kind: 'text', text: outcome.text });
+          }
+        } catch {
+          /* 观测回调异常绝不影响网关返回 */
+        }
+      }
+
       return {
         rawText: outcome.text,
         text: outcome.text,
@@ -472,7 +570,7 @@ function abortPromise(signal: AbortSignal): Promise<never> {
 function approxTokensLen(messages: readonly LlmMessage[]): number {
   let total = 0;
   for (const m of messages) {
-    total += estimateApproxTokens(m.content);
+    total += estimateLlmContentApproxTokens(m.content);
     if (m.role === 'assistant' && m.toolCalls !== undefined && m.toolCalls.length > 0) {
       total += estimateApproxTokens(JSON.stringify(m.toolCalls));
     }

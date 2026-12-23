@@ -45,7 +45,7 @@ function fp(files, versions = VERSIONS) {
   return persona.fingerprintOf(
     {
       'IDENTITY.md': files.identity,
-      'CONDUCT.md': files.conduct,
+      'SAFETY.md': files.conduct,
       'SPEECH_STYLE.md': files.speechStyle,
       'RELATIONSHIPS.md': files.relationships,
     },
@@ -76,7 +76,7 @@ check('V5 · 变化的仍是合法指纹', /^sha256:[0-9a-f]{64}$/.test(identity
 // ---- 2. 六输入逐一单独改，都必须变 ----
 const singleChanges = [
   ['IDENTITY.md', { ...BASE, identity: `${BASE.identity}X` }],
-  ['CONDUCT.md', { ...BASE, conduct: `${BASE.conduct}X` }],
+  ['SAFETY.md', { ...BASE, conduct: `${BASE.conduct}X` }],
   ['SPEECH_STYLE.md', { ...BASE, speechStyle: `${BASE.speechStyle}X` }],
   ['RELATIONSHIPS.md', { ...BASE, relationships: 'X' }],
 ];
@@ -190,7 +190,7 @@ try {
   const personaDir = join(dir, 'persona');
   await mkdir(personaDir, { recursive: true });
   await writeFile(join(personaDir, 'IDENTITY.md'), BASE.identity, 'utf8');
-  await writeFile(join(personaDir, 'CONDUCT.md'), BASE.conduct, 'utf8');
+  await writeFile(join(personaDir, 'SAFETY.md'), BASE.conduct, 'utf8');
   await writeFile(join(personaDir, 'SPEECH_STYLE.md'), BASE.speechStyle, 'utf8');
   await writeFile(join(personaDir, 'RELATIONSHIPS.md'), BASE.relationships, 'utf8');
 
@@ -226,7 +226,7 @@ const loadedView = await (async () => {
   const pDir = join(viewDir, 'persona');
   await mkdir(pDir, { recursive: true });
   await writeFile(join(pDir, 'IDENTITY.md'), BASE.identity, 'utf8');
-  await writeFile(join(pDir, 'CONDUCT.md'), BASE.conduct, 'utf8');
+  await writeFile(join(pDir, 'SAFETY.md'), BASE.conduct, 'utf8');
   await writeFile(join(pDir, 'SPEECH_STYLE.md'), BASE.speechStyle, 'utf8');
   await writeFile(join(pDir, 'RELATIONSHIPS.md'), '', 'utf8');
   const loaded = await persona.loadPersona(pDir, VERSIONS);

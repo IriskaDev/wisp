@@ -4,7 +4,7 @@
 
 import type { Context } from '@deepseek-ai/cordis';
 import type { Json, JsonSchema } from './json-schema.js';
-import type { ToolCall } from './llm.js';
+import type { LlmImagePart, ToolCall } from './llm.js';
 import type { EntityScope, LoopKind } from './loop.js';
 import type { MemoryHandleView, TriggerEnvelope, WorkStamp } from './types.js';
 
@@ -26,6 +26,11 @@ export interface ToolExecContext {
   deferContext(note: string): void;
   /** Marks that this turn genuinely delivered speech via an external channel tool. */
   recordExternalSpeech(entry: { readonly channel: string; readonly text: string }): void;
+  /**
+   * Attach ephemeral multimodal images to this tool call result for the immediately
+   * following LLM step only. Images are never persisted to memory or tool telemetry.
+   */
+  attachImages?(images: readonly LlmImagePart[]): void;
 }
 
 /** Readonly descriptor shared by guards, restrict predicates, and tool listings. */
@@ -97,6 +102,7 @@ export interface ToolPostExecState {
   content: string;
   isError: boolean;
   presentationMeta?: Json;
+  images?: readonly LlmImagePart[];
 }
 
 export interface ToolExecutionEvent {
@@ -119,6 +125,7 @@ export interface ToolExecutionResult {
   readonly content: string;
   readonly isError: boolean;
   readonly presentationMeta?: Json;
+  readonly images?: readonly LlmImagePart[];
 }
 
 export interface ToolService {

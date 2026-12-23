@@ -6,7 +6,7 @@
  *   2. Cordis @wisp/play 集成：recordAction 绑定守卫、onBodyBound 就绪后再起周期时钟（join 慢握手不误触）、
  *      leave / onBodyLost / 插件卸载 / 实体离场四点同步清理；
  *   3. 纯聊天实体零污染与动态工具显隐：非游玩实体及 reflection 后台循环零注入、零 play_* 工具；
- *   4. Playbook 分层供给：索引 1200 字裁剪、play_consult_playbook 4000 字裁剪 + 附带 WorldNotes + 缺省章节提示；
+ *   4. Playbook 分层供给：索引 2400 字裁剪、play_consult_playbook 8000 字裁剪 + 附带 WorldNotes + 缺省章节提示；
  *   5. 真实 EntityLoopRunner + GlobalScheduler + @wisp/plugin-silence + @wisp/play：
  *      - 调度器单次签发 eventId 在 agent/pre-turn 转 external 并遵守 stay_silent 零幻觉入库；
  *      - 伪造 sourceKind:'schedule' 仍被 GlobalScheduler 以 TASK_DISABLED 拒收；
@@ -121,7 +121,7 @@ function createFakeTimerHarness(clock) {
 function makePersona(name) {
   const files = {
     'IDENTITY.md': `我是${name}，运行在 wisp 微内核里的测试伙伴。`,
-    'CONDUCT.md': '如实表达，不编造记忆，遵守安全边界。',
+    'SAFETY.md': '如实表达，不编造记忆，遵守安全边界。',
     'SPEECH_STYLE.md': '简洁自然。',
     'RELATIONSHIPS.md': '用户是长期相伴的朋友。',
   };
@@ -130,7 +130,7 @@ function makePersona(name) {
     fingerprint: `sha256:${'a'.repeat(64)}`,
     bytes: {
       'IDENTITY.md': Buffer.byteLength(files['IDENTITY.md'], 'utf8'),
-      'CONDUCT.md': Buffer.byteLength(files['CONDUCT.md'], 'utf8'),
+      'SAFETY.md': Buffer.byteLength(files['SAFETY.md'], 'utf8'),
       'SPEECH_STYLE.md': Buffer.byteLength(files['SPEECH_STYLE.md'], 'utf8'),
       'RELATIONSHIPS.md': Buffer.byteLength(files['RELATIONSHIPS.md'], 'utf8'),
     },
@@ -1012,6 +1012,7 @@ await runCase('3. 纯聊天实体与 reflection 后台循环对 Playbook / Actio
       'play_read_action_log',
       'play_set_goal',
       'play_update_goal',
+      'play_world_board',
       'play_world_notes_delete',
       'play_world_notes_get',
       'play_world_notes_query',
@@ -1027,11 +1028,11 @@ await runCase('3. 纯聊天实体与 reflection 后台循环对 Playbook / Actio
 // ===========================================================================
 console.log('\n=== 4. Playbook 分层供给与 ActionLog 工具 ===');
 
-await runCase('4. Playbook 目录 1200 码点上限、章节 4000 码点上限+WorldNotes、缺失枚举与最近行动上下文', async () => {
+await runCase('4. Playbook 目录 2400 码点上限、章节 8000 码点上限+WorldNotes、缺失枚举与最近行动上下文', async () => {
   const h = await createFullHarness();
   try {
     const { entityId, scope } = await h.attachEntity('指引员');
-    const longContent = '策略规范细节。'.repeat(1200);
+    const longContent = '策略规范细节。'.repeat(1500);
     const fake = makeFakeGameAdapter({
       playbook: {
         getIndex: () => ({
@@ -1039,7 +1040,7 @@ await runCase('4. Playbook 目录 1200 码点上限、章节 4000 码点上限+W
           topics: Array.from({ length: 24 }, (_, i) => ({
             sectionId: `sec_${i}`,
             title: `主题标题 ${i}`,
-            summary: '非常长的专题介绍内容。'.repeat(6),
+            summary: '非常长的专题介绍内容。'.repeat(10),
           })),
           suggestedSections: ['sec_0', 'modes'],
         }),
@@ -1058,7 +1059,7 @@ await runCase('4. Playbook 目录 1200 码点上限、章节 4000 码点上限+W
     const active = await h.joinWorldForEntity(entityId, fake, '指引测试服');
     await h.worldNotesStore.upsert(entityId, active.saveKey, active.worldKey, 'base_camp', '西侧山丘有安全营地');
 
-    // 验证 play-playbook-index 严格 <= 1200 码点且保留高优建议章节
+    // 验证 play-playbook-index 严格 <= PLAY_PLAYBOOK_INDEX_MAX_CHARS 码点且保留高优建议章节
     const providers = h.prompts.listContextProviders('main', scope.ctx);
     const indexProvider = providers.find((p) => p.name === 'play-playbook-index');
     const indexText = await indexProvider.render(scope, makeTrigger());
@@ -1081,7 +1082,7 @@ await runCase('4. Playbook 目录 1200 码点上限、章节 4000 码点上限+W
       recordExternalSpeech: () => {},
     });
 
-    // 查阅命中章节 -> <= 4000 码点且附带 worldNotes
+    // 查阅命中章节 -> <= PLAY_PLAYBOOK_SECTION_MAX_CHARS 码点且附带 worldNotes
     const [hit] = await h.tools.executeBatch(
       [{ callId: 'c1', name: 'play_consult_playbook', arguments: { sectionId: 'modes' } }],
       execCtx,
@@ -1091,7 +1092,7 @@ await runCase('4. Playbook 目录 1200 码点上限、章节 4000 码点上限+W
     assert.ok(hit.content.includes('模式调度详述 (modes)'), hit.content);
     assert.ok(hit.content.includes('西侧山丘有安全营地'), hit.content);
     const bodyPart = hit.content.split('\n\n相关章节：')[0].replace(/^\[[^\]]+\]\n/, '');
-    eq('consult 正文精确裁剪至 4000 码点', [...bodyPart].length, PLAY_PLAYBOOK_SECTION_MAX_CHARS);
+    eq(`consult 正文精确裁剪至 ${PLAY_PLAYBOOK_SECTION_MAX_CHARS} 码点`, [...bodyPart].length, PLAY_PLAYBOOK_SECTION_MAX_CHARS);
 
     // 查阅缺失章节 -> section-not-found + availableSections
     const [miss] = await h.tools.executeBatch(
@@ -1631,6 +1632,7 @@ console.log('\n=== 6. 自适应节律、配额、防撞车与 modelOverride ==='
 await runCase('6a. 默认参数对齐、25s->45s 平静退避与高显著行动立即拉回 25s', async () => {
   eq('activeIntervalMs', DEFAULT_PLAY_AUTONOMY_CONFIG.activeIntervalMs, 25_000);
   eq('calmIntervalMs', DEFAULT_PLAY_AUTONOMY_CONFIG.calmIntervalMs, 45_000);
+  eq('maxCalmIntervalMs', DEFAULT_PLAY_AUTONOMY_CONFIG.maxCalmIntervalMs, 300_000);
   eq('activeRecentWindowMs', DEFAULT_PLAY_AUTONOMY_CONFIG.activeRecentWindowMs, 180_000);
   eq('calmThresholdTicks', DEFAULT_PLAY_AUTONOMY_CONFIG.calmThresholdTicks, 3);
   eq('maxRequestsPerHour', DEFAULT_PLAY_AUTONOMY_CONFIG.maxRequestsPerHour, 120);
@@ -1659,7 +1661,18 @@ await runCase('6a. 默认参数对齐、25s->45s 平静退避与高显著行动�
     const calmTimer = h.timerHarness.activeList()[0];
     eq('连续平静且超活跃窗后切换为 45s 退避', calmTimer.delayMs, 45_000);
 
-    // 刚重装 45s 时立刻写入一条 high 显著度行动日志 -> 立刻将挂起的 45s 收紧为 25s！
+    // 继续静默触发多级指数退避：90s -> 180s -> 300s（封顶）
+    const expectedBackoffs = [90_000, 180_000, 300_000];
+    for (let j = 0; j < expectedBackoffs.length; j += 1) {
+      h.stub.setScript([{ text: '', toolCalls: [{ callId: `sb-${j}`, name: 'stay_silent', arguments: {} }], stopReason: 'tool_use' }]);
+      await h.timerHarness.fireNext();
+      for (let w = 0; w < 400 && h.timerHarness.timers.size === 0; w += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      eq(`多级退避第 ${j + 2} 级为 ${expectedBackoffs[j]}ms`, h.timerHarness.activeList()[0].delayMs, expectedBackoffs[j]);
+    }
+
+    // 刚重装 300s 时立刻写入一条 high 显著度行动日志 -> 立刻将挂起的 300s 收紧为 25s！
     h.host.rootCtx.play.recordAction({
       entityId,
       pluginId: fake.adapter.pluginId,
@@ -1669,7 +1682,7 @@ await runCase('6a. 默认参数对齐、25s->45s 平静退避与高显著行动�
       salience: 'high',
     });
     const tightened = h.timerHarness.activeList()[0];
-    eq('高显著行动立即将 45s 退避时钟收紧为 25s', tightened.delayMs, 25_000);
+    eq('高显著行动立即将 300s 退避时钟收紧为 25s', tightened.delayMs, 25_000);
   } finally {
     await h.destroy();
   }
@@ -2128,6 +2141,37 @@ await runCase('7. 45s 冷却、2 次未回应进入 4min 退避、玩家双端�
     await scope.enqueueTrigger({ sourceKind: 'peer', taskType: 'peer', sourceActorId: 'ent-other', content: '嗨', allowSilence: true });
     eq('peer 互聊不递增 unansweredCount', h.host.rootCtx.play.autonomyHelpGateOf(entityId).unansweredCount, 1);
 
+    // 同世界同伴公屏聊天（sourceKind=external, meta.isCompanion=true）触发的公屏回复同样不递增 unansweredCount、不受退避提示干扰
+    h.stub.setScript([
+      { text: '', toolCalls: [{ callId: 'comp-chat-1', name: 'test_game_say', arguments: { text: '煤炭我看着呢' } }], stopReason: 'tool_use' },
+      { text: '', toolCalls: [], stopReason: 'end_turn' },
+    ]);
+    await scope.enqueueTrigger({
+      sourceKind: 'external',
+      sourceActorId: 'DeepSeekChan',
+      content: '[公屏聊天] DeepSeekChan（同伴·DeepSeek）：胡萝卜烤好啦',
+      allowSilence: true,
+      meta: { channel: 'test', kind: 'chat', isCompanion: true, speaker: 'DeepSeekChan' },
+    });
+    eq(
+      '同世界同伴公屏聊天触发回复不递增 unansweredCount',
+      h.host.rootCtx.play.autonomyHelpGateOf(entityId).unansweredCount,
+      1,
+    );
+    eq(
+      '同伴公屏聊天回合不受主动发言退避文案干扰',
+      guidance.render(
+        scope,
+        makeTrigger({
+          sourceKind: 'external',
+          taskType: 'external',
+          sourceActorId: 'DeepSeekChan',
+          meta: { isCompanion: true },
+        }),
+      ),
+      null,
+    );
+
     // 玩家通过游戏内对应账号发话 -> 立即清零冷却/退避！
     h.stub.setScript([
       { text: '', toolCalls: [{ callId: 'rep', name: 'test_game_say', arguments: { text: '来啦来啦！' } }], stopReason: 'tool_use' },
@@ -2444,6 +2488,40 @@ await runCase('7c. speechChannel 通用渠道注入、in-world 隔离 recent_dia
         renderedWithTool.includes('ui_say'),
       'renderPlaySituationContext 注入 speechToolName 后应同时提示游戏工具与 ui_say',
     );
+    assert.ok(
+      renderedWithTool.includes('完全吵不到现实中的用户'),
+      'renderPlaySituationContext 在游戏内时应明确虚实物理边界',
+    );
+    const renderedUserAbsent = renderPlaySituationContext(
+      {
+        current: {
+          pluginId: 'wisp-plugin-chan-spec',
+          gameId: 'sandbox-chat',
+          label: '测试世界',
+          state: 'in-world',
+          saveKey: 'p-1234',
+          worldKey: 'w-1',
+        },
+        offers: [
+          {
+            offerId: 'off-1',
+            pluginId: 'wisp-plugin-chan-spec',
+            label: '测试世界',
+            joinable: false,
+            blockedReason: null,
+            userIsHere: false,
+            selfIsHere: true,
+            joinCount: 1,
+          },
+        ],
+      },
+      '',
+      'game_say',
+    );
+    assert.ok(
+      typeof renderedUserAbsent === 'string' && renderedUserAbsent.includes('用户当前不在游戏内：不必干等'),
+      '用户不在游戏内时应提示不必干等',
+    );
 
     // Ensure chat channel kept strictly UI turns
     const chats = await memory.readRecent(20, { kinds: ['chat'] });
@@ -2579,7 +2657,405 @@ await runCase('9. 前台一次性任务进展期不唤醒巡检、零消耗配�
     }
     eq('前台任务超过卡滞阈值零进展时唤醒 LLM 兜底', h.stub.invokeCount, 1);
     const promptSent = JSON.stringify(h.stub.requests[0] ?? '');
-    assert.ok(promptSent.includes('[卡滞提醒]'), `唤醒消息应包含 [卡滞提醒]: ${promptSent.slice(0, 300)}`);
+    assert.ok(promptSent.includes('是不是卡住了'), `唤醒消息应包含第一人称卡滞念头: ${promptSent.slice(0, 300)}`);
+  } finally {
+    await h.destroy();
+  }
+});
+
+// ===========================================================================
+// 7c. 连续闲置立目标轻推 + 同世界共享心愿板 WorldBoardStore & play_world_board
+// ===========================================================================
+console.log('\n=== 7c. 连续闲置自主立目标轻推 & 同世界共享心愿板 ===');
+
+await runCase('7c. 连续闲置自主立目标轻推 + 同世界共享心愿板（跨实体/跨重启/空板零占用/隔离）', async () => {
+  const { WorldBoardStore, PLAY_WORLD_BOARD_TOOL, PLAY_WORLD_BOARD_CONTEXT_NAME } = await import(
+    '../dist/builtin-plugins/play/index.js'
+  );
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+
+  const boardDir = mkdtempSync(join(tmpdir(), 'wisp-world-board-'));
+  try {
+    // 1) WorldBoardStore 单体：空板零渲染、add/去重/claim/unclaim/complete/remove 及跨实例重加载持久化
+    let clockNow = 1000;
+    const storeA = new WorldBoardStore({ dataDir: boardDir, now: () => clockNow });
+    await storeA.preload('wisp-plugin-chan-spec', 'world-alpha');
+    eq('空心愿板 renderCachedSummary 返回 null', storeA.renderCachedSummary('wisp-plugin-chan-spec', 'world-alpha'), null);
+
+    const add1 = await storeA.add('wisp-plugin-chan-spec', 'world-alpha', {
+      title: '建造附魔塔与甘蔗园',
+      note: '需要 15 个书架',
+      source: 'player',
+      entityId: 'ent-a',
+      entityName: '吉米奈',
+    });
+    eq('新增心愿成功', add1.ok, true);
+    const dup = await storeA.add('wisp-plugin-chan-spec', 'world-alpha', {
+      title: '  建造附魔塔与甘蔗园 ',
+      source: 'companion',
+      entityId: 'ent-b',
+      entityName: 'DeepSeek',
+    });
+    eq('同名未完成项自动去重', dup.ok && dup.deduplicated === true && dup.item.id === add1.item.id, true);
+
+    clockNow += 500;
+    const add2 = await storeA.add('wisp-plugin-chan-spec', 'world-alpha', {
+      title: '扩建牛羊牧场',
+      entityId: 'ent-b',
+      entityName: 'DeepSeek',
+      claim: true,
+    });
+    eq('add + claim:true 直接置为 in_progress', add2.ok && add2.item.status === 'in_progress', true);
+
+    const claimed = await storeA.claim('wisp-plugin-chan-spec', 'world-alpha', {
+      id: add1.item.id,
+      entityId: 'ent-a',
+      entityName: '吉米奈',
+    });
+    eq('claim 成功', claimed.ok && claimed.item.claimedByName === '吉米奈', true);
+    const unclaimed = await storeA.unclaim('wisp-plugin-chan-spec', 'world-alpha', { id: add1.item.id });
+    eq('unclaim 成功回到 open', unclaimed.ok && unclaimed.item.status === 'open', true);
+
+    // 模拟重启：全新 WorldBoardStore 实例读同目录
+    const storeB = new WorldBoardStore({ dataDir: boardDir, now: () => clockNow });
+    await storeB.preload('wisp-plugin-chan-spec', 'world-alpha');
+    const summaryB = storeB.renderCachedSummary('wisp-plugin-chan-spec', 'world-alpha');
+    assert.ok(
+      typeof summaryB === 'string' &&
+        summaryB.includes('[同世界共享心愿板]') &&
+        summaryB.includes('扩建牛羊牧场') &&
+        summaryB.includes('建造附魔塔与甘蔗园') &&
+        summaryB.includes('认领:DeepSeek'),
+      `重启重加载应完整保留进行中与待办条目: ${summaryB}`,
+    );
+    const comp2 = await storeB.complete('wisp-plugin-chan-spec', 'world-alpha', { id: add2.item.id });
+    eq('complete 成功', comp2.ok && comp2.item.status === 'done', true);
+    const rem1 = await storeB.remove('wisp-plugin-chan-spec', 'world-alpha', { id: add1.item.id });
+    eq('remove 成功', rem1.ok, true);
+
+    // 1b) 远期企划（kind: 'project' + milestones[]）：日常摘要静默零刷屏、空闲轻声提示、里程碑增删改完与重启持久化
+    const projBoard = 'world-projects';
+    const projRes = await storeB.add('wisp-plugin-chan-spec', projBoard, {
+      title: '完成终局大挑战',
+      note: '不急着赶，慢慢备齐',
+      kind: 'project',
+      milestones: ['凑齐基础准备', '打通前置关卡'],
+      entityId: 'ent-a',
+      entityName: '吉米奈',
+    });
+    eq('新增远期企划成功', projRes.ok && projRes.item.kind === 'project' && projRes.item.milestones?.length === 2, true);
+    eq(
+      '仅含远期企划时 renderCachedSummary 返回 null（日常零刷屏）',
+      storeB.renderCachedSummary('wisp-plugin-chan-spec', projBoard),
+      null,
+    );
+    const idleHint0 = storeB.renderIdleProjectHint('wisp-plugin-chan-spec', projBoard);
+    assert.ok(
+      typeof idleHint0 === 'string' &&
+        idleHint0.includes('远期企划') &&
+        idleHint0.includes('0/2') &&
+        idleHint0.includes('m1'),
+      `空闲提示应展示远期企划进度与下一前置里程碑: ${idleHint0}`,
+    );
+    const full0 = storeB.renderFullListSummary('wisp-plugin-chan-spec', projBoard);
+    assert.ok(
+      typeof full0 === 'string' &&
+        full0.includes('[远期企划]') &&
+        full0.includes('[ ] m1') &&
+        full0.includes('[ ] m2'),
+      `完整清单应展开里程碑明细: ${full0}`,
+    );
+
+    const msAdd = await storeB.addMilestone('wisp-plugin-chan-spec', projBoard, {
+      id: projRes.item.id,
+      label: '约同伴热身演练',
+    });
+    eq('addMilestone 生成 m3', msAdd.ok && msAdd.item.milestones?.some((m) => m.id === 'm3'), true);
+    const msRem = await storeB.removeMilestone('wisp-plugin-chan-spec', projBoard, {
+      id: projRes.item.id,
+      milestoneId: 'm2',
+    });
+    eq('removeMilestone 删除 m2', msRem.ok && msRem.item.milestones?.length === 2, true);
+    const msDone1 = await storeB.completeMilestone('wisp-plugin-chan-spec', projBoard, {
+      id: projRes.item.id,
+      milestoneId: 'm1',
+      entityName: '吉米奈',
+    });
+    eq('完成 m1 时 allMilestonesDone=false', msDone1.ok && msDone1.allMilestonesDone === false, true);
+    const claimedProj = await storeB.claim('wisp-plugin-chan-spec', projBoard, {
+      id: projRes.item.id,
+      entityId: 'ent-a',
+      entityName: '吉米奈',
+    });
+    eq('认领远期企划成功', claimedProj.ok && claimedProj.item.kind === 'project', true);
+    const unclaimedProj = await storeB.unclaim('wisp-plugin-chan-spec', projBoard, {
+      id: projRes.item.id,
+    });
+    eq(
+      'unclaim 保留远期企划 kind 与 milestones',
+      unclaimedProj.ok && unclaimedProj.item.kind === 'project' && unclaimedProj.item.milestones?.length === 2,
+      true,
+    );
+    const msDone2 = await storeB.completeMilestone('wisp-plugin-chan-spec', projBoard, {
+      id: projRes.item.id,
+      milestoneId: 'm3',
+      entityName: 'DeepSeek',
+    });
+    eq('完成最后里程碑 m3 时 allMilestonesDone=true', msDone2.ok && msDone2.allMilestonesDone === true, true);
+    const readyHint = storeB.renderIdleProjectHint('wisp-plugin-chan-spec', projBoard);
+    assert.ok(
+      typeof readyHint === 'string' && readyHint.includes('已全部就绪'),
+      `前置全部就绪时提示应鼓励自由决定尝试: ${readyHint}`,
+    );
+
+    const storeC = new WorldBoardStore({ dataDir: boardDir, now: () => clockNow });
+    await storeC.preload('wisp-plugin-chan-spec', projBoard);
+    const reloaded = (await storeC.list('wisp-plugin-chan-spec', projBoard)).find((it) => it.id === projRes.item.id);
+    eq(
+      '重启后远期企划 kind 与里程碑完成态完整保留',
+      reloaded?.kind === 'project' &&
+        reloaded.milestones?.length === 2 &&
+        reloaded.milestones.every((m) => m.done),
+      true,
+    );
+
+    // 验证里程碑无数量上限（10 条初始 + 2 条追加 = 12 条，重启后全部保留）
+    const manyProj = await storeC.add('wisp-plugin-chan-spec', projBoard, {
+      title: '超长里程碑企划',
+      kind: 'project',
+      milestones: Array.from({ length: 10 }, (_, i) => `阶段准备 ${String(i + 1)}`),
+      entityId: 'ent-a',
+      entityName: '吉米奈',
+    });
+    eq('10 条初始里程碑创建成功', manyProj.ok && manyProj.item.milestones?.length === 10, true);
+    const extra11 = await storeC.addMilestone('wisp-plugin-chan-spec', projBoard, {
+      id: manyProj.item.id,
+      label: '阶段准备 11',
+    });
+    const extra12 = await storeC.addMilestone('wisp-plugin-chan-spec', projBoard, {
+      id: manyProj.item.id,
+      label: '阶段准备 12',
+    });
+    eq('追加第 11/12 条里程碑无上限', extra11.ok && extra12.ok && extra12.item.milestones?.length === 12, true);
+    const storeD = new WorldBoardStore({ dataDir: boardDir, now: () => clockNow });
+    await storeD.preload('wisp-plugin-chan-spec', projBoard);
+    const reloadedMany = (await storeD.list('wisp-plugin-chan-spec', projBoard)).find((it) => it.id === manyProj.item.id);
+    eq('重启后全部 12 条里程碑完整保留', reloadedMany?.milestones?.length === 12, true);
+    const fullMany = storeD.renderFullListSummary('wisp-plugin-chan-spec', projBoard);
+    assert.ok(
+      typeof fullMany === 'string' && fullMany.includes('m12 阶段准备 12'),
+      `完整清单应完整展示 m12: ${fullMany}`,
+    );
+  } finally {
+    rmSync(boardDir, { recursive: true, force: true });
+  }
+
+  // 2) 全链路 Kernel/Cordis：两位同世界伙伴共享心愿板、连续闲置立目标轻推、纯聊/reflection 工具隔离
+  const h = await createFullHarness();
+  try {
+    const attached = await h.attachEntity('吉米奈');
+    const entityA = attached.entityId;
+    const scopeA = attached.scope;
+    const attachedB = await h.attachEntity('DeepSeek');
+    const entityB = attachedB.entityId;
+    const pureChat = await h.attachEntity('PureChat');
+    const pureChatScope = pureChat.scope;
+
+    const fake = makeFakeGameAdapter({
+      pluginId: 'wisp-plugin-board-e2e',
+      gameId: 'board-game',
+    });
+    const fakeDisposer = h.host.rootCtx.play.registerGame(fake.adapter);
+    try {
+      await h.joinWorldForEntity(entityA, fake);
+
+      // 连续闲置第 2 拍（calmStreak >= 1, goal === null）唤醒应包含心愿板与立目标轻推
+      h.stub.setScript([{ text: '', toolCalls: [], stopReason: 'end_turn' }]);
+      const firstTickIdx = h.stub.requests.length;
+      await h.timerHarness.fireNext();
+      for (let w = 0; w < 200 && h.stub.requests.length <= firstTickIdx; w += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      // 等待 first tick commit 完成（写入 calmStreak=1 并重排 timer）
+      for (let w = 0; w < 200 && h.timerHarness.activeList().length === 0; w += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const reqCountAfterFirstTick = h.stub.requests.length;
+      eq(
+        '首拍未超闲置前不重复冗余轻推',
+        JSON.stringify(h.stub.requests[firstTickIdx] ?? '').includes('发呆好一阵'),
+        false,
+      );
+
+      h.stub.setScript([
+        {
+          text: '',
+          toolCalls: [
+            {
+              callId: 'wb-add-1',
+              name: PLAY_WORLD_BOARD_TOOL,
+              arguments: { op: 'add', title: '去东边探索找村庄', note: '顺路采点甘蔗', claim: true },
+            },
+          ],
+          stopReason: 'tool_use',
+        },
+        { text: '', toolCalls: [{ callId: 'sil-done', name: 'stay_silent', arguments: {} }], stopReason: 'tool_use' },
+      ]);
+      const secondTickIdx = h.stub.requests.length;
+      await h.timerHarness.fireNext();
+      for (let w = 0; w < 200 && h.stub.requests.length < reqCountAfterFirstTick + 2; w += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const secondTickUser = JSON.stringify(h.stub.requests[secondTickIdx] ?? '');
+      assert.ok(
+        secondTickUser.includes('发呆好一阵') &&
+          secondTickUser.includes('play_world_board') &&
+          secondTickUser.includes('play_set_goal'),
+        `连续闲置巡检应包含立目标轻推: ${secondTickUser.slice(0, 400)}`,
+      );
+
+      // 让同世界另一伙伴加入同一世界，在下一回合的 system prompt 中也能通过 play-world-board 上下文看见该共享待办
+      await h.joinWorldForEntity(entityB, fake);
+      h.stub.setScript([{ text: '', toolCalls: [], stopReason: 'end_turn' }]);
+      const beforePartnerIdx = h.stub.requests.length;
+      await attachedB.scope.enqueueTrigger({
+        sourceKind: 'observation',
+        content: '周围一切正常',
+        allowSilence: true,
+      });
+      const partnerAllMsgs = (h.stub.requests[beforePartnerIdx]?.messages ?? [])
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+        .join('\n');
+      assert.ok(
+        partnerAllMsgs.includes('[同世界共享心愿板]') && partnerAllMsgs.includes('去东边探索找村庄'),
+        `同世界伙伴 B 应通过 play-world-board 共享看见该待办: ${partnerAllMsgs.slice(0, 400)}`,
+      );
+
+      // 通过真实工具管线新增远期企划（同时验证 JSON Schema 与 execute）-> 普通 observation 不刷屏，仅空闲自发巡检轻声提示
+      h.stub.setScript([
+        {
+          text: '',
+          toolCalls: [
+            {
+              callId: 'wb-proj-add',
+              name: PLAY_WORLD_BOARD_TOOL,
+              arguments: {
+                op: 'add',
+                title: '远期探索大企划',
+                kind: 'project',
+                milestones: ['收集地图线索', '筹备远程物资'],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        },
+        {
+          text: '',
+          toolCalls: [
+            {
+              callId: 'wb-proj-list',
+              name: PLAY_WORLD_BOARD_TOOL,
+              arguments: { op: 'list' },
+            },
+          ],
+          stopReason: 'tool_use',
+        },
+        { text: '', toolCalls: [{ callId: 'wb-proj-sil', name: 'stay_silent', arguments: {} }], stopReason: 'tool_use' },
+      ]);
+      const listReqIdx = h.stub.requests.length + 2;
+      await attached.scope.enqueueTrigger({
+        sourceKind: 'observation',
+        content: '记录一个远期大企划并查看清单',
+        allowSilence: true,
+      });
+      const listReqText = JSON.stringify(h.stub.requests[listReqIdx] ?? '');
+      assert.ok(
+        listReqText.includes('[远期企划]') &&
+          listReqText.includes('收集地图线索') &&
+          listReqText.includes('筹备远程物资'),
+        `工具 list 结果应展开远期企划里程碑明细: ${listReqText.slice(0, 600)}`,
+      );
+      const projIdMatch = /\[#(p\d+)\]\s*远期探索大企划/.exec(listReqText);
+      assert.ok(projIdMatch, `应能从工具结果解析远期企划 ID: ${listReqText.slice(0, 600)}`);
+      const projId = projIdMatch[1];
+
+      // 普通 observation 回合：play-world-board 摘要不得泄漏远期企划详情
+      h.stub.setScript([{ text: '', toolCalls: [], stopReason: 'end_turn' }]);
+      const normalObsIdx = h.stub.requests.length;
+      await attachedB.scope.enqueueTrigger({
+        sourceKind: 'observation',
+        content: '日常闲聊观察',
+        allowSilence: true,
+      });
+      const normalObsText = (h.stub.requests[normalObsIdx]?.messages ?? [])
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+        .join('\n');
+      eq('普通 observation 回合不把远期企划刷进上下文', normalObsText.includes('远期探索大企划'), false);
+
+      // 完成 m1 后，下一次空闲自发巡检应在 [自主游玩节律指引] 中轻声提示 m2
+      h.stub.setScript([
+        {
+          text: '',
+          toolCalls: [
+            {
+              callId: 'wb-proj-m1-done',
+              name: PLAY_WORLD_BOARD_TOOL,
+              arguments: { op: 'milestone_done', id: projId, milestoneId: 'm1' },
+            },
+          ],
+          stopReason: 'tool_use',
+        },
+        { text: '', toolCalls: [{ callId: 'wb-m1-sil', name: 'stay_silent', arguments: {} }], stopReason: 'tool_use' },
+      ]);
+      const afterM1Idx = h.stub.requests.length + 1;
+      await attached.scope.enqueueTrigger({
+        sourceKind: 'observation',
+        content: '勾销第一个前置里程碑',
+        allowSilence: true,
+      });
+      const afterM1Text = (h.stub.requests[afterM1Idx]?.messages ?? [])
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+        .join('\n');
+      assert.ok(
+        afterM1Text.includes('"allMilestonesDone":false') && afterM1Text.includes('[x] m1'),
+        `工具 milestone_done 应返回 allMilestonesDone:false 且标记 m1 完成: ${afterM1Text.slice(-600)}`,
+      );
+
+      h.stub.setScript([{ text: '', toolCalls: [], stopReason: 'end_turn' }]);
+      const projTickIdx = h.stub.requests.length;
+      await h.timerHarness.fireNext();
+      for (let w = 0; w < 200 && h.stub.requests.length <= projTickIdx; w += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      const projTickText = (h.stub.requests[projTickIdx]?.messages ?? [])
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+        .join('\n');
+      assert.ok(
+        projTickText.includes('远期企划') &&
+          projTickText.includes('远期探索大企划') &&
+          projTickText.includes('1/2') &&
+          projTickText.includes('m2 筹备远程物资'),
+        `空闲自发巡检应轻声提示远期企划下一前置里程碑: ${projTickText.slice(0, 600)}`,
+      );
+
+      // 工具可见性：在场主循环可见，纯聊实体与 reflection 不可见
+      const isVisible = async (sc, loopKind, sourceKind) => {
+        const list = await h.tools.listVisible({
+          scope: sc,
+          loopId: loopKind,
+          loopKind,
+          trigger: makeTrigger({ sourceKind }),
+        });
+        return list.some((t) => t.name === PLAY_WORLD_BOARD_TOOL);
+      };
+      eq('在场 main 可见 play_world_board', await isVisible(scopeA, 'main', 'observation'), true);
+      eq('reflection 不可见 play_world_board', await isVisible(scopeA, 'reflection', 'observation'), false);
+      eq('纯聊实体不可见 play_world_board', await isVisible(pureChatScope, 'main', 'ui-user'), false);
+      eq('PLAY_WORLD_BOARD_CONTEXT_NAME 对齐', PLAY_WORLD_BOARD_CONTEXT_NAME, 'play-world-board');
+    } finally {
+      fakeDisposer();
+    }
   } finally {
     await h.destroy();
   }
@@ -2610,6 +3086,7 @@ await runCase('8. M1-A 内核文件零游戏专属词汇', async () => {
     join(repoRoot, 'packages/play-api/src/index.ts'),
     join(repoRoot, 'src/play/action-log-store.ts'),
     join(repoRoot, 'src/play/goal-store.ts'),
+    join(repoRoot, 'src/play/world-board.ts'),
     join(repoRoot, 'src/play/autonomy-scheduler.ts'),
     join(repoRoot, 'src/builtin-plugins/play/playbook.ts'),
     join(repoRoot, 'src/builtin-plugins/play/tools.ts'),
@@ -2627,6 +3104,43 @@ await runCase('8. M1-A 内核文件零游戏专属词汇', async () => {
     for (const term of forbidden) {
       assert.equal(content.includes(term), false, `禁止在游戏无关内核文件 ${filePath} 中出现专词 "${term}"`);
     }
+  }
+});
+
+await runCase('9. KV-Cache 排序与绝对时间：play-action-recent 使用 MM-DD HH:MM 且动态段按稳定性递增排序', async () => {
+  const h = await createFullHarness({ autonomy: { enabled: true } });
+  try {
+    const { entityId, scope } = await h.attachEntity('排序验证');
+    const providers = h.prompts.listContextProviders('main', scope.ctx);
+    const byName = new Map(providers.map((p) => [p.name, p.order]));
+    assert.ok(byName.get('play-playbook-index') < byName.get('play-goal'));
+    assert.ok(byName.get('play-goal') < byName.get('play-world-board'));
+    assert.ok(byName.get('play-world-board') < byName.get('play-situation'));
+    assert.ok(byName.get('play-situation') < byName.get('play-autonomy-guidance'));
+    assert.ok(byName.get('play-autonomy-guidance') < byName.get('play-action-recent'));
+
+    const fake = makeFakeGameAdapter({ pluginId: 'wisp-plugin-order', gameId: 'game-order' });
+    h.host.rootCtx.play.registerGame(fake.adapter);
+    await h.joinWorldForEntity(entityId, fake);
+
+    const epochMs = Math.max(h.clock.wallNow(), Date.UTC(2026, 11, 19, 13, 5, 0));
+    h.host.rootCtx.play.recordAction({
+      entityId,
+      pluginId: fake.adapter.pluginId,
+      kind: 'task',
+      activityName: 'scout',
+      summary: '巡查周边道路',
+      outcome: 'completed',
+      occurredAtMs: epochMs,
+    });
+    const recentProvider = providers.find((p) => p.name === 'play-action-recent');
+    const text1 = recentProvider.render(scope, makeTrigger({ createdAtMs: epochMs + 60_000 }));
+    const text2 = recentProvider.render(scope, makeTrigger({ createdAtMs: epochMs + 180_000 }));
+    assert.ok(text1 && text2);
+    assert.equal(text1.includes('分钟前') || text1.includes('刚刚'), false, `真实时间戳不得渲染相对时间: ${text1}`);
+    assert.equal(text1, text2, '推进 2 分钟后 play-action-recent 仍必须逐字节一致');
+  } finally {
+    await h.destroy();
   }
 });
 

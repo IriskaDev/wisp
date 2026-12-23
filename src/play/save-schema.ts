@@ -166,7 +166,7 @@ export type PlaySaveParseResult =
 export const DEFAULT_PLAY_POLICY: PlayPolicy = {
   followUser: 'prefer',
   allowSelfInitiatedJoin: true,
-  rejoinOnRestart: true,
+  rejoinOnRestart: false,
   joinCooldownMs: 60_000,
   maxFailStreak: 3,
 };

@@ -8,7 +8,7 @@
  *          (a) Minimal kernel safety boundaries (persona read-only + no memory
  *              fabrication; ZERO JSON output format constraint, ZERO legacy
  *              turn-protocol wrappers)
- *          (b) Persona 4 files (`IDENTITY.md`, `SPEECH_STYLE.md`, `CONDUCT.md`,
+ *          (b) Persona 4 files (`IDENTITY.md`, `SPEECH_STYLE.md`, `SAFETY.md`,
  *              `RELATIONSHIPS.md`) when `includePersona !== false`
  *          (c) Static plugin `sections` sorted deterministically by `order ASC`
  *      - Dynamic contexts, memory snippets, recent turns, and deferred notes
@@ -74,7 +74,7 @@ const DEFAULT_SEGMENT_ORDER: readonly SegmentName[] = [
 /** Token/size meter matching `src/kernel/token-meter.ts` (`approx-token-v1`). */
 export const PROMPT_METER = APPROX_TOKEN_METER;
 export const MIN_RECENT_FLOOR_TURNS = 4;
-export const MAX_RECENT_EXTERNAL_TURNS = 16;
+export const MAX_RECENT_EXTERNAL_TURNS = 24;
 export const RECENT_EXTERNAL_DIALOGUE_MAX_TOKENS = 1500;
 
 /** Minimal kernel safety boundaries for foreground/persona-enabled loops. */
@@ -85,7 +85,7 @@ export const BACKGROUND_SAFETY_BOUNDARIES = [
   '你是 wisp 内核中的一个 AI 实体（后台任务循环）。',
   '',
   '边界规则（必须遵守）：',
-  '1. 人格资料（IDENTITY.md、CONDUCT.md、SPEECH_STYLE.md、RELATIONSHIPS.md）在本次运行期是只读的，你没有任何写回它们的通道。',
+  '1. 人格资料（IDENTITY.md、SAFETY.md、SPEECH_STYLE.md、RELATIONSHIPS.md）在本次运行期是只读的，你没有任何写回它们的通道。',
   '2. 缺失的记忆、事实或历史不得编造。',
 ].join('\n');
 
@@ -97,19 +97,86 @@ const RECENT_DIALOGUE_HEADER =
 const RECENT_PLAY_DIALOGUE_HEADER =
   '[recent_play_dialogue]\n[近期游戏内互动对话记录（仅作本场游戏内上下文参考；严禁与桌面私聊混淆）]\n';
 
-function formatRecentTurnLine(role: 'user' | 'assistant', normalizedContent: string): string {
+/** 仅对真实历元时间戳（>= 2000-01-01T00:00:00Z）输出人类可读本地时间，避免测试虚构小序号误印 1970。 */
+const MIN_WALL_CLOCK_EPOCH_MS = 946_684_800_000;
+const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+/**
+ * 将真实历元毫秒时间戳格式化为紧凑、不可变的本地时间串（`YYYY-MM-DD 周X HH:MM`）。
+ *
+ * 为什么用绝对本地时间而非相对时间（如「5分钟前」）：
+ *   1. 对话历史里每条过往消息的时间前缀一经写入就永久不变，不破坏 `[recent_dialogue]` 的 KV-Cache 前缀复用；
+ *   2. 角色同时能直接感知年月日、星期几、早晚时段与相邻消息之间的真实时间跨度。
+ */
+export function formatPromptLocalTime(createdAtMs: number | undefined): string {
+  if (
+    typeof createdAtMs !== 'number' ||
+    !Number.isFinite(createdAtMs) ||
+    createdAtMs < MIN_WALL_CLOCK_EPOCH_MS
+  ) {
+    return '';
+  }
+  const d = new Date(createdAtMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const yyyy = String(d.getFullYear());
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const weekday = WEEKDAY_ZH[d.getDay()] ?? '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${weekday} ${hh}:${min}`;
+}
+
+/**
+ * 历史对话行使用的紧凑不可变本地时间（同年 `MM-DD HH:MM`，跨年补齐 `YYYY-MM-DD HH:MM`），
+ * 配合当前触发封套上的完整 `YYYY-MM-DD 周X HH:MM` 锚点，兼顾清晰时间感、低 token 占用与 KV-Cache 稳定性。
+ */
+export function formatPromptTurnTime(
+  createdAtMs: number | undefined,
+  referenceYear?: number,
+): string {
+  if (
+    typeof createdAtMs !== 'number' ||
+    !Number.isFinite(createdAtMs) ||
+    createdAtMs < MIN_WALL_CLOCK_EPOCH_MS
+  ) {
+    return '';
+  }
+  const d = new Date(createdAtMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const year = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  if (referenceYear !== undefined && year === referenceYear) {
+    return `${mm}-${dd} ${hh}:${min}`;
+  }
+  return `${String(year)}-${mm}-${dd} ${hh}:${min}`;
+}
+
+function formatRecentTurnLine(
+  role: 'user' | 'assistant',
+  normalizedContent: string,
+  createdAtMs?: number,
+  referenceYear?: number,
+): string {
   const safeBody = normalizedContent
     .replace(/[\u0085\u2028\u2029]/g, '\n')
     .replace(/\n/g, '\n  ');
+  const timeText = formatPromptTurnTime(createdAtMs, referenceYear);
+  const timePrefix = timeText !== '' ? `[${timeText}] ` : '';
   return role === 'assistant'
-    ? `- 我（ui_say）：${safeBody}`
-    : `- 用户：${safeBody}`;
+    ? `${timePrefix}- 我（ui_say）：${safeBody}`
+    : `${timePrefix}- 用户：${safeBody}`;
 }
 
 function formatRecentExternalTurnLine(
   role: 'user' | 'assistant',
   normalizedContent: string,
   speaker?: string,
+  createdAtMs?: number,
+  referenceYear?: number,
 ): string {
   const safeBody = normalizedContent
     .replace(/[\u0085\u2028\u2029]/g, '\n')
@@ -118,10 +185,12 @@ function formatRecentExternalTurnLine(
     typeof speaker === 'string'
       ? speaker.replace(/[\r\n\u0085\u2028\u2029]/g, ' ').trim()
       : '';
+  const timeText = formatPromptTurnTime(createdAtMs, referenceYear);
+  const timePrefix = timeText !== '' ? `[${timeText}] ` : '';
   if (role === 'assistant') {
     return safeSpeaker !== ''
-      ? `- ${safeSpeaker}：${safeBody}`
-      : `- 我（游戏内）：${safeBody}`;
+      ? `${timePrefix}- ${safeSpeaker}：${safeBody}`
+      : `${timePrefix}- 我（游戏内）：${safeBody}`;
   }
   if (safeSpeaker !== '') {
     if (
@@ -129,18 +198,18 @@ function formatRecentExternalTurnLine(
       safeBody.startsWith(`${safeSpeaker}：`) ||
       safeBody.startsWith(`[${safeSpeaker}]`)
     ) {
-      return `- ${safeBody}`;
+      return `${timePrefix}- ${safeBody}`;
     }
-    return `- ${safeSpeaker}：${safeBody}`;
+    return `${timePrefix}- ${safeSpeaker}：${safeBody}`;
   }
   if (
     /^(?![^\s:：[\]]*\d[:：]\s*\d)[^\s:：[\]]{1,40}(?::\s+|：\s*)\S/u.test(safeBody) ||
     /^(?![^\s:：[\]]*\d[:：]\s*\d)[^\s:：[\]]{1,40}:(?!\/)\S/u.test(safeBody) ||
     /^\[[^\]]{1,40}\]\s*\S/u.test(safeBody)
   ) {
-    return `- ${safeBody}`;
+    return `${timePrefix}- ${safeBody}`;
   }
-  return `- 玩家：${safeBody}`;
+  return `${timePrefix}- 玩家：${safeBody}`;
 }
 
 export type RecentTurnsOrder = 'auto' | 'newest-first' | 'oldest-first';
@@ -232,11 +301,17 @@ export function estimateTokens(text: string): number {
   return estimateApproxTokens(text);
 }
 
-/** Sum `estimateTokens(message.content)` across a message list. */
+/** Sum approximate tokens across a message list (image parts billed as 1000 approx tokens). */
 export function estimateMessagesTokens(messages: readonly LlmMessage[]): number {
   let total = 0;
   for (const msg of messages) {
-    total += estimateTokens(msg.content);
+    if (typeof msg.content === 'string') {
+      total += estimateTokens(msg.content);
+    } else {
+      for (const part of msg.content) {
+        total += part.type === 'text' ? estimateTokens(part.text) : 1000;
+      }
+    }
   }
   return total;
 }
@@ -256,7 +331,7 @@ function buildProtectedSystemParts(
     KERNEL_SAFETY_BOUNDARIES,
     `## IDENTITY.md\n${normalizePersonaText(files['IDENTITY.md'])}`,
     `## SPEECH_STYLE.md\n${normalizePersonaText(files['SPEECH_STYLE.md'])}`,
-    `## CONDUCT.md\n${normalizePersonaText(files['CONDUCT.md'])}`,
+    `## SAFETY.md\n${normalizePersonaText(files['SAFETY.md'])}`,
     `## RELATIONSHIPS.md\n${normalizePersonaText(files['RELATIONSHIPS.md'])}`,
   ];
 }
@@ -305,8 +380,10 @@ export function renderTriggerMessage(trigger: TriggerEnvelope): string {
     trigger.sourceActorId !== null && trigger.sourceActorId.trim() !== ''
       ? ` from=${trigger.sourceActorId.trim()}`
       : '';
+  const timeText = formatPromptLocalTime(trigger.createdAtMs);
+  const timeSuffix = timeText !== '' ? ` @ ${timeText}` : '';
   const body = normalizePersonaText(trigger.content);
-  return `[event:${trigger.eventId}] (${trigger.sourceKind}${actor})\n${body}`;
+  return `[event:${trigger.eventId}] (${trigger.sourceKind}${actor}${timeSuffix})\n${body}`;
 }
 
 /**
@@ -515,10 +592,17 @@ export function assembleLoopPrompt(
     return total;
   };
 
+  const referenceYear =
+    typeof input.trigger.createdAtMs === 'number' &&
+    Number.isFinite(input.trigger.createdAtMs) &&
+    input.trigger.createdAtMs >= MIN_WALL_CLOCK_EPOCH_MS
+      ? new Date(input.trigger.createdAtMs).getFullYear()
+      : undefined;
+
   const rawRecentTurns = includeRecentChat ? (input.recentTurns ?? []) : [];
   const newestFirstTurns = toNewestFirstTurns(rawRecentTurns, recentOrder).map((turn) => {
     const content = normalizePersonaText(turn.content);
-    const line = formatRecentTurnLine(turn.role, content);
+    const line = formatRecentTurnLine(turn.role, content, turn.createdAtMs, referenceYear);
     return {
       role: turn.role,
       content,
@@ -535,7 +619,13 @@ export function assembleLoopPrompt(
     recentOrder,
   ).map((turn) => {
     const content = normalizePersonaText(turn.content);
-    return formatRecentExternalTurnLine(turn.role, content, turn.speaker);
+    return formatRecentExternalTurnLine(
+      turn.role,
+      content,
+      turn.speaker,
+      turn.createdAtMs,
+      referenceYear,
+    );
   });
   // Keep at most 16 newest in-world turns within the 1500-token soft cap; truncate oversized single turns instead of evicting older valid turns.
   const externalCandidates = newestFirstExternalAll.slice(0, MAX_RECENT_EXTERNAL_TURNS);
@@ -923,7 +1013,7 @@ export function assembleLoopPrompt(
 
   const identityUnits = includePersona && input.persona ? estimateTokens(normalizePersonaText(input.persona.files['IDENTITY.md'])) : 0;
   const speechUnits = includePersona && input.persona ? estimateTokens(normalizePersonaText(input.persona.files['SPEECH_STYLE.md'])) : 0;
-  const conductUnits = includePersona && input.persona ? estimateTokens(normalizePersonaText(input.persona.files['CONDUCT.md'])) : 0;
+  const conductUnits = includePersona && input.persona ? estimateTokens(normalizePersonaText(input.persona.files['SAFETY.md'])) : 0;
   const relUnits = includePersona && input.persona ? estimateTokens(normalizePersonaText(input.persona.files['RELATIONSHIPS.md'])) : 0;
 
   const baseBoundaryUnits = estimateTokens(

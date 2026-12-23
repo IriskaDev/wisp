@@ -982,6 +982,10 @@ async function bootRenderer(scenario = {}) {
         }
         return ok(playStatusView(entityId, src.value));
       },
+      join: async (entityId, pluginId) => {
+        if (typeof control.onJoin === 'function') return await control.onJoin(entityId, pluginId);
+        return ok({ ok: true, pluginId: pluginId ?? 'wisp-plugin-minecraft', worldLabel: '测试世界' });
+      },
       leave: async () => ok({ ok: true }),
     },
   };
@@ -1067,6 +1071,11 @@ await check('Case A · 初始空态显示未进过世界，且退出世界按钮
     `空态文案应保留原文，实际 ${JSON.stringify(inspPlayText(byId))}`,
   );
   assert.strictEqual(
+    byId.get('insp-play-join').disabled,
+    false,
+    '伙伴不在任何世界时，「让它进入世界」应可用',
+  );
+  assert.strictEqual(
     byId.get('insp-play-leave').disabled,
     true,
     '伙伴不在任何世界时，「让它退出世界」必须禁用（旧实现始终可点）',
@@ -1111,6 +1120,11 @@ await check('Case B · 对话邀请成功后游玩态即时同步（列表/顶�
     `顶栏应显示世界名，实际 ${JSON.stringify(byId.get('chat-playbar').textContent)}`,
   );
   assert.strictEqual(
+    byId.get('insp-play-join').disabled,
+    true,
+    'in-world 时「让它进入世界」应禁用',
+  );
+  assert.strictEqual(
     byId.get('insp-play-leave').disabled,
     false,
     'in-world 时「让它退出世界」应可用',
@@ -1152,6 +1166,11 @@ await check('Case C · 点「游玩」页签会主动刷新，且按钮随状态
   assert.ok(
     inspPlayText(byId).includes('不在任何世界'),
     `切页后应看到最新状态，实际 ${JSON.stringify(inspPlayText(byId))}`,
+  );
+  assert.strictEqual(
+    byId.get('insp-play-join').disabled,
+    false,
+    'idle 时「让它进入世界」应恢复可用',
   );
   assert.strictEqual(
     byId.get('insp-play-leave').disabled,
@@ -1800,6 +1819,39 @@ await check('Case F4 · 恢复到可见时立即刷一次并恢复轮询', async
   assert.ok(
     playCalls.length > afterHidden,
     '恢复可见时应立即刷新一次（用户切回来看到的是最新状态）',
+  );
+});
+
+await check('Case G · 点「让它进入世界」按钮直接调用 play.join 并即时同步为在世界里', async () => {
+  let current = idleGames;
+  const joinCalls = [];
+  const { byId, control } = await bootRenderer({
+    playStatus: {
+      mode: 'function',
+      get: async (entityId) => ok(playStatusView(entityId, current)),
+    },
+  });
+  control.onJoin = async (entityId, pluginId) => {
+    joinCalls.push({ entityId, pluginId });
+    current = inWorldGames;
+    return ok({ ok: true, pluginId: 'wisp-plugin-minecraft', worldLabel: '主人的 1.21.1 服务器' });
+  };
+  await flushMicrotasks();
+
+  const joinBtn = byId.get('insp-play-join');
+  const leaveBtn = byId.get('insp-play-leave');
+  assert.strictEqual(joinBtn.disabled, false, 'idle 时进入按钮应可点');
+  assert.strictEqual(leaveBtn.disabled, true, 'idle 时退出按钮应禁用');
+
+  joinBtn.dispatchEvent({ type: 'click', preventDefault() {} });
+  await flushMicrotasks(80);
+
+  assert.strictEqual(joinCalls.length, 1, '点击「让它进入世界」应触发一次 play.join');
+  assert.strictEqual(joinBtn.disabled, true, '进入后「让它进入世界」应禁用');
+  assert.strictEqual(leaveBtn.disabled, false, '进入后「让它退出世界」应启用');
+  assert.ok(
+    inspPlayText(byId).includes('wisp-plugin-minecraft') && !inspPlayText(byId).includes('不在任何世界'),
+    `进入后界面应更新为在世界里，实际 ${JSON.stringify(inspPlayText(byId))}`,
   );
 });
 

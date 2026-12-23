@@ -236,8 +236,8 @@ try {
     infoA.threadId === infoB.threadId && infoA.threadId > 0,
     `${infoA.threadId} / ${infoB.threadId}`,
   );
-  eq('A user_version = 4', infoA.userVersion, 4);
-  eq('B user_version = 4', infoB.userVersion, 4);
+  eq('A user_version = 5', infoA.userVersion, 5);
+  eq('B user_version = 5', infoB.userVersion, 5);
 
   // ---- A / B 句柄互不干扰：再各写一条，确认仍是各自 DB ----
   await handleA.append({
