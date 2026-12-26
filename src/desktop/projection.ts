@@ -90,6 +90,13 @@ import type {
   ProviderAuthLogoutView,
   ProviderAuthView,
   ProviderProtocolListView,
+  AcpConfigChoiceView,
+  AcpListView,
+  AcpModelOptionView,
+  AcpProbeCapabilitiesView,
+  AcpProbeResultView,
+  AcpProfileView,
+  AcpRemoveResultView,
 } from './dto.js';
 
 export class ProjectionError extends Error {
@@ -659,6 +666,126 @@ export function projectProviderAuthLogout(value: unknown): ProviderAuthLogoutVie
   return {
     providerId: asString(raw['providerId'], 'authLogout.providerId', 64),
     loggedOut: asBool(raw['loggedOut'], 'authLogout.loggedOut'),
+  };
+}
+
+const ACP_PRESET_IDS = new Set(['agy', 'claude', 'codex', 'gemini', 'opencode', 'custom']);
+const ACP_LAUNCH_MODES = new Set(['native', 'npx-adapter', 'custom']);
+
+function projectAcpProbeCapabilities(
+  value: unknown,
+  where: string,
+): AcpProbeCapabilitiesView | null {
+  if (value === null || value === undefined) return null;
+  const raw = asRecord(value, where);
+  const availableModels: AcpModelOptionView[] = asArray(
+    raw['availableModels'] ?? [],
+    `${where}.availableModels`,
+    128,
+  ).map((item, idx) => {
+    const m = asRecord(item, `${where}.availableModels[${idx}]`);
+    return {
+      id: sanitizePluginText(asString(m['id'], `${where}.availableModels[${idx}].id`, 128), 128),
+      name: sanitizePluginText(asString(m['name'], `${where}.availableModels[${idx}].name`, 128), 128),
+    };
+  });
+  const thoughtLevelOptions: AcpConfigChoiceView[] = asArray(
+    raw['thoughtLevelOptions'] ?? [],
+    `${where}.thoughtLevelOptions`,
+    32,
+  ).map((item, idx) => {
+    const c = asRecord(item, `${where}.thoughtLevelOptions[${idx}]`);
+    const descRaw = c['description'];
+    const description =
+      typeof descRaw === 'string' && descRaw.trim() !== ''
+        ? sanitizePluginText(asString(descRaw, `${where}.thoughtLevelOptions[${idx}].description`, 256), 256)
+        : undefined;
+    return {
+      value: sanitizePluginText(asString(c['value'], `${where}.thoughtLevelOptions[${idx}].value`, 64), 64),
+      name: sanitizePluginText(asString(c['name'], `${where}.thoughtLevelOptions[${idx}].name`, 128), 128),
+      ...(description !== undefined ? { description } : {}),
+    };
+  });
+  return {
+    agentName:
+      raw['agentName'] === null || raw['agentName'] === undefined
+        ? null
+        : sanitizePluginText(asString(raw['agentName'], `${where}.agentName`, 128), 128),
+    agentVersion:
+      raw['agentVersion'] === null || raw['agentVersion'] === undefined
+        ? null
+        : sanitizePluginText(asString(raw['agentVersion'], `${where}.agentVersion`, 64), 64),
+    supportsHttpMcp: asBool(raw['supportsHttpMcp'], `${where}.supportsHttpMcp`),
+    supportsImagePrompt: asBool(raw['supportsImagePrompt'], `${where}.supportsImagePrompt`),
+    supportsSystemPromptAppend: asBool(
+      raw['supportsSystemPromptAppend'],
+      `${where}.supportsSystemPromptAppend`,
+    ),
+    availableModels,
+    thoughtLevelOptions,
+    probedAtMs: asInt(raw['probedAtMs'], `${where}.probedAtMs`, 0, Number.MAX_SAFE_INTEGER),
+  };
+}
+
+export function projectAcpProfile(value: unknown, where = 'acpProfile'): AcpProfileView {
+  const raw = asRecord(value, where);
+  const presetId = asString(raw['presetId'], `${where}.presetId`, 32);
+  if (!ACP_PRESET_IDS.has(presetId)) bad(`${where}.presetId`);
+  const launchMode = asString(raw['launchMode'], `${where}.launchMode`, 32);
+  if (!ACP_LAUNCH_MODES.has(launchMode)) bad(`${where}.launchMode`);
+  const args = asArray(raw['args'], `${where}.args`, 32).map((item, idx) =>
+    sanitizePluginText(asString(item, `${where}.args[${idx}]`, 256), 256),
+  );
+  return {
+    id: asString(raw['id'], `${where}.id`, 64),
+    presetId: presetId as AcpProfileView['presetId'],
+    displayName: sanitizePluginText(asString(raw['displayName'], `${where}.displayName`, 80), 80),
+    description: sanitizePluginText(asString(raw['description'] ?? '', `${where}.description`, 512), 512),
+    configured: asBool(raw['configured'], `${where}.configured`),
+    enabled: asBool(raw['enabled'], `${where}.enabled`),
+    detected: asBool(raw['detected'], `${where}.detected`),
+    launchMode: launchMode as AcpProfileView['launchMode'],
+    detectionNote: sanitizePluginText(asString(raw['detectionNote'] ?? '', `${where}.detectionNote`, 256), 256),
+    command: sanitizePluginText(asString(raw['command'], `${where}.command`, 256), 256),
+    args,
+    model:
+      raw['model'] === null || raw['model'] === undefined
+        ? null
+        : sanitizePluginText(asString(raw['model'], `${where}.model`, 128), 128),
+    thoughtLevel:
+      raw['thoughtLevel'] === null || raw['thoughtLevel'] === undefined
+        ? null
+        : sanitizePluginText(asString(raw['thoughtLevel'], `${where}.thoughtLevel`, 64), 64),
+    timeoutMs: asInt(raw['timeoutMs'], `${where}.timeoutMs`, 30_000, 1_800_000),
+    lastProbe: projectAcpProbeCapabilities(raw['lastProbe'], `${where}.lastProbe`),
+    updatedAt:
+      raw['updatedAt'] === null || raw['updatedAt'] === undefined
+        ? null
+        : asString(raw['updatedAt'], `${where}.updatedAt`, 64),
+  };
+}
+
+export function projectAcpList(value: unknown): AcpListView {
+  const raw = asRecord(value, 'acpList');
+  return {
+    profiles: asArray(raw['profiles'], 'acpList.profiles', 64).map((item, idx) =>
+      projectAcpProfile(item, `acpList.profiles[${idx}]`),
+    ),
+  };
+}
+
+export function projectAcpProbeResult(value: unknown): AcpProbeResultView {
+  const raw = asRecord(value, 'acpProbe');
+  return {
+    profile: projectAcpProfile(raw['profile'], 'acpProbe.profile'),
+  };
+}
+
+export function projectAcpRemoveResult(value: unknown): AcpRemoveResultView {
+  const raw = asRecord(value, 'acpRemove');
+  return {
+    removed: asBool(raw['removed'], 'acpRemove.removed'),
+    id: asString(raw['id'], 'acpRemove.id', 64),
   };
 }
 
@@ -1913,6 +2040,9 @@ export function projectPluginConfigSchema(
   if (isWriteOnly) {
     out['writeOnly'] = true;
   } else {
+    if (raw['format'] === 'acp-profile') {
+      out['format'] = 'acp-profile';
+    }
     if (raw['default'] !== undefined) {
       out['default'] = projectPluginJsonValue(raw['default'], null, `${where}.default`, depth + 1);
     }
@@ -3160,6 +3290,8 @@ export function projectCompanionAutonomy(rawValue: unknown, where = 'autonomy'):
     readonly schemaVersion: 1;
     readonly enabled: boolean;
     readonly intervalMinutes: number;
+    readonly selfScheduleMinMinutes: number;
+    readonly selfScheduleMaxMinutes: number;
     readonly allowGroupChat: boolean;
     readonly allowDirectMessage: boolean;
     readonly allowJoinGame: boolean;
@@ -3167,15 +3299,44 @@ export function projectCompanionAutonomy(rawValue: unknown, where = 'autonomy'):
     readonly quietHoursEnd: number | null;
     readonly updatedAtMs: number;
   };
+  readonly nextSelfWakeup: {
+    readonly scope: 'desktop' | 'play';
+    readonly fireAtMs: number;
+    readonly prompt: string;
+  } | null;
 } {
   const raw = asRecord(rawValue, where);
   const cfg = asRecord(raw['config'], `${where}.config`);
+  const rawSelfMin =
+    cfg['selfScheduleMinMinutes'] === undefined
+      ? 1
+      : asInt(cfg['selfScheduleMinMinutes'], `${where}.config.selfScheduleMinMinutes`, 1, 720);
+  const rawSelfMax =
+    cfg['selfScheduleMaxMinutes'] === undefined
+      ? 720
+      : asInt(cfg['selfScheduleMaxMinutes'], `${where}.config.selfScheduleMaxMinutes`, 1, 720);
+  let nextSelfWakeup: {
+    readonly scope: 'desktop' | 'play';
+    readonly fireAtMs: number;
+    readonly prompt: string;
+  } | null = null;
+  if (raw['nextSelfWakeup'] !== null && raw['nextSelfWakeup'] !== undefined) {
+    const nw = asRecord(raw['nextSelfWakeup'], `${where}.nextSelfWakeup`);
+    const scope = nw['scope'] === 'play' ? 'play' : 'desktop';
+    nextSelfWakeup = {
+      scope,
+      fireAtMs: asInt(nw['fireAtMs'], `${where}.nextSelfWakeup.fireAtMs`, 0, Number.MAX_SAFE_INTEGER),
+      prompt: asString(nw['prompt'], `${where}.nextSelfWakeup.prompt`, 320),
+    };
+  }
   return {
     entityId: asString(raw['entityId'], `${where}.entityId`, 64),
     config: {
       schemaVersion: 1,
       enabled: asBool(cfg['enabled'], `${where}.config.enabled`),
       intervalMinutes: asInt(cfg['intervalMinutes'], `${where}.config.intervalMinutes`, 3, 240),
+      selfScheduleMinMinutes: rawSelfMin <= rawSelfMax ? rawSelfMin : 1,
+      selfScheduleMaxMinutes: rawSelfMin <= rawSelfMax ? rawSelfMax : 720,
       allowGroupChat: asBool(cfg['allowGroupChat'], `${where}.config.allowGroupChat`),
       allowDirectMessage: asBool(cfg['allowDirectMessage'], `${where}.config.allowDirectMessage`),
       allowJoinGame: asBool(cfg['allowJoinGame'], `${where}.config.allowJoinGame`),
@@ -3183,5 +3344,6 @@ export function projectCompanionAutonomy(rawValue: unknown, where = 'autonomy'):
       quietHoursEnd: asNullableInt(cfg['quietHoursEnd'], `${where}.config.quietHoursEnd`, 0, 23),
       updatedAtMs: asInt(cfg['updatedAtMs'], `${where}.config.updatedAtMs`, 0, Number.MAX_SAFE_INTEGER),
     },
+    nextSelfWakeup,
   };
 }

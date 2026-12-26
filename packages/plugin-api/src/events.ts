@@ -5,6 +5,7 @@
 
 import '@deepseek-ai/cordis';
 
+import type { AcpService } from './acp.js';
 import type { LlmService } from './llm.js';
 import type {
   PreTurnState,
@@ -38,6 +39,11 @@ declare module '@deepseek-ai/cordis' {
     tools: ToolService;
     control: ControlService;
     secrets: SecretsService;
+    /**
+     * Optional core service for delegating background tasks to external
+     * ACP-compatible CLI agents configured by the user.
+     */
+    acp?: AcpService;
     /**
      * Mounted only on external-plugin child contexts. Absent on the root
      * context, so a plugin cannot read another plugin's directory.

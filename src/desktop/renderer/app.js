@@ -99,6 +99,28 @@
       authLogout(providerId) {
         return window.wisp.providers.authLogout(providerId);
       },
+      // ---- 外部 CLI / ACP 代理（可选）----
+      acpList() {
+        if (!window.wisp || !window.wisp.providers || typeof window.wisp.providers.acpList !== 'function') {
+          return Promise.resolve({ ok: true, value: { profiles: [] } });
+        }
+        return window.wisp.providers.acpList();
+      },
+      acpDetect() {
+        if (!window.wisp || !window.wisp.providers || typeof window.wisp.providers.acpDetect !== 'function') {
+          return Promise.resolve({ ok: true, value: { profiles: [] } });
+        }
+        return window.wisp.providers.acpDetect();
+      },
+      acpProbe(id) {
+        return window.wisp.providers.acpProbe(id);
+      },
+      acpSave(input) {
+        return window.wisp.providers.acpSave(input);
+      },
+      acpRemove(id) {
+        return window.wisp.providers.acpRemove(id);
+      },
     },
 
     // ---- 实体 ----
@@ -381,6 +403,8 @@
     lifecycle: 'starting',
     /** 服务商列表 */
     providers: [],
+    /** 外部 CLI / ACP 代理列表 */
+    acpProfiles: [],
     /** 协议预设 */
     presets: [],
     /** 实体列表 */

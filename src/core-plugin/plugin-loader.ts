@@ -307,6 +307,7 @@ const SCHEMA_ALLOWED_KEYWORDS = new Set([
   'description',
   'default',
   'writeOnly',
+  'format',
 ]);
 
 function isPathInside(rootDir: string, targetPath: string): boolean {
@@ -575,6 +576,7 @@ function sanitizeSchemaNode(node: Json): Json {
   for (const [key, val] of Object.entries(src)) {
     if (!SCHEMA_ALLOWED_KEYWORDS.has(key)) continue;
     if (isWriteOnly && key === 'default') continue;
+    if (key === 'format' && val !== 'acp-profile') continue;
 
     if (key === 'properties' && val !== null && typeof val === 'object' && !Array.isArray(val)) {
       const propsOut: Record<string, Json> = {};

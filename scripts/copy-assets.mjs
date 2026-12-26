@@ -20,6 +20,8 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 /** 固定清单：源（相对仓库根） → 目标（相对 dist）。 */
 export const ASSETS = [
   ['src/secrets/permissions-win32.ps1', 'dist/secrets/permissions-win32.ps1'],
+  // ACP stdio-to-HTTP MCP bridge (zero-dependency ESM script spawned on fallback)
+  ['src/acp/mcp-stdio-bridge.mjs', 'dist/acp/mcp-stdio-bridge.mjs'],
   // renderer：无打包器，原样复制（app-types.d.ts 只供 IDE/tsc 检查，不进运行时）
   //
   // 七份 JS 必须全部登记，且**加载顺序由 index.html 的 <script defer> 决定**：

@@ -20,6 +20,7 @@
 import { Context, Service, symbols, type Fiber } from '@deepseek-ai/cordis';
 import {
   resolveRetryPolicy,
+  type AcpService,
   type KernelService,
   type LlmProtocolAdapter as PluginLlmProtocolAdapter,
   type LlmProtocolDescriptor,
@@ -39,6 +40,7 @@ import {
   type LlmProtocolAdapter as ProviderProtocolAdapter,
 } from '../provider/protocol-registry.js';
 import type { LlmProviderRegistry } from '../provider/provider-registry.js';
+import { AcpServiceProvider } from '../acp/manager.js';
 import {
   ControlBridge,
   ControlBridgeService,
@@ -417,6 +419,7 @@ export interface CordisHostDeps {
   readonly resolveLlmRoute?: (providerId: string) => LlmRouteInfo | undefined;
   readonly controlTarget?: ControlBridgeTarget;
   readonly turnExecutor?: LoopTurnExecutor;
+  readonly acp?: AcpService;
   readonly onListenerError?: (err: unknown, context: string) => void;
 }
 
@@ -461,6 +464,9 @@ export class CordisHost {
       deps.resolveLlmRoute,
       this.providerRegistry ?? undefined,
     );
+    if (deps.acp !== undefined) {
+      new AcpServiceProvider(this.rootCtx, deps.acp);
+    }
   }
 
   /**

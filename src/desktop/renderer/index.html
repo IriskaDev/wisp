@@ -214,9 +214,15 @@
                 <p class="hint autonomy-hint">开启后，不在游戏世界里时她可自主去群聊、私聊你、进世界玩或安静摸鱼。</p>
                 <div class="autonomy-sub" id="ed-autonomy-opts">
                   <label class="autonomy-field">
-                    <span>间隔(分)</span>
+                    <span>兜底巡检(分)</span>
                     <input type="number" id="ed-autonomy-interval" min="3" max="240" value="20" />
                   </label>
+                  <div class="autonomy-quiet">
+                    <span>自定范围(分)</span>
+                    <input type="number" id="ed-autonomy-self-min" min="1" max="720" value="1" />
+                    <span>至</span>
+                    <input type="number" id="ed-autonomy-self-max" min="1" max="720" value="720" />
+                  </div>
                   <div class="autonomy-checks">
                     <label><input type="checkbox" id="ed-autonomy-group" checked /> 群聊发言</label>
                     <label><input type="checkbox" id="ed-autonomy-dm" checked /> 主动私聊</label>
@@ -228,6 +234,7 @@
                     <span>至</span>
                     <input type="number" id="ed-autonomy-q-end" min="0" max="23" placeholder="如 8" />
                   </div>
+                  <p class="hint autonomy-hint is-hidden" id="ed-autonomy-self-next"></p>
                   <div class="autonomy-foot">
                     <button type="button" class="btn ghost btn-xs" id="ed-autonomy-trigger">现在自主决定一次</button>
                     <span class="hint" id="ed-autonomy-msg" role="status"></span>
@@ -474,6 +481,22 @@
 
       <div id="provider-message" class="message" role="status"></div>
       <ul id="provider-list" class="provider-grid"></ul>
+
+      <div class="acp-section" id="acp-section">
+        <div class="view-head acp-head">
+          <div>
+            <h2 class="acp-title">外部 CLI 代理（ACP，可选）</h2>
+            <p class="view-sub">检测本机已安装的主流 CLI 并单独配置模型与思考强度；插件按需选用，未配置时默认使用伙伴自身 API。</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="acp-detect" class="btn">重新检测本机 CLI</button>
+            <button type="button" id="acp-new" class="btn">新增自定义 CLI</button>
+          </div>
+        </div>
+        <p class="hint acp-notice">使用提示：Wisp 仅通过官方原生 ACP/MCP 接口将单个独立子任务委托给本机官方 CLI 运行，不提取或复用账号凭据。请仅限个人自用，勿将其用于高频无人值守循环或充当日常主对话的模型代理，以免触发对应 CLI 服务商的使用条款限制（高频场景建议在对应 CLI 内配置自有 API Key 或按量付费账户）。</p>
+        <div id="acp-message" class="message" role="status"></div>
+        <ul id="acp-list" class="provider-grid"></ul>
+      </div>
     </section>
 
     <!-- ---------- 视图四：插件管理 ---------- -->
@@ -613,6 +636,57 @@
   </aside>
 
   <!-- 插件配置抽屉 -->
+  <div class="drawer-mask" id="acp-drawer-mask"></div>
+  <aside class="drawer" id="acp-drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h2 id="acp-form-title">配置外部 CLI 代理</h2>
+      <button type="button" class="icon-btn" id="acp-cancel" title="关闭">
+        <span data-icon="close"></span>
+      </button>
+    </div>
+
+    <form id="acp-form" class="drawer-body" autocomplete="off">
+      <div class="field">
+        <label for="acp-id">配置 ID</label>
+        <input id="acp-id" type="text" maxlength="64" required placeholder="例如 agy 或 my-cli" />
+      </div>
+      <div class="field">
+        <label for="acp-name">显示名称</label>
+        <input id="acp-name" type="text" maxlength="80" required placeholder="例如 Antigravity CLI" />
+      </div>
+      <label class="check">
+        <input id="acp-enabled" type="checkbox" />
+        <span>启用此代理（供插件下拉选用）</span>
+      </label>
+      <div class="field">
+        <label for="acp-command">启动命令</label>
+        <input id="acp-command" type="text" maxlength="256" required placeholder="例如 agy 或 npx" />
+      </div>
+      <div class="field">
+        <label for="acp-args">启动参数（空格分隔）</label>
+        <input id="acp-args" type="text" maxlength="1024" placeholder="例如 acp --include-default-customizations=false --sandbox" />
+      </div>
+      <div class="field">
+        <label for="acp-model-select">模型（探测后可选，或留空跟随 CLI 默认）</label>
+        <select id="acp-model-select"></select>
+        <input id="acp-model" type="text" maxlength="128" placeholder="留空则跟随 CLI 默认模型" />
+      </div>
+      <div class="field">
+        <label for="acp-thought-select">思考强度（探测后可选）</label>
+        <select id="acp-thought-select"></select>
+      </div>
+      <div class="field">
+        <label for="acp-timeout">单次任务超时（秒）</label>
+        <input id="acp-timeout" type="number" min="30" max="1800" value="300" />
+      </div>
+      <div class="drawer-actions">
+        <button type="submit" class="btn primary" id="acp-submit">保存</button>
+        <button type="button" class="btn" id="acp-probe-btn">探测模型与能力</button>
+      </div>
+      <div class="hint" id="acp-status" role="status"></div>
+    </form>
+  </aside>
+
   <div class="drawer-mask" id="plugin-drawer-mask"></div>
   <aside class="drawer" id="plugin-drawer" aria-hidden="true">
     <div class="drawer-head">

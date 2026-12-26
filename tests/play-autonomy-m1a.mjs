@@ -3144,5 +3144,319 @@ await runCase('9. KV-Cache 排序与绝对时间：play-action-recent 使用 MM-
   }
 });
 
+await runCase('10. PlayAutonomyScheduler 集成 SelfScheduleStore：不抢拍、保活、自定 prompt 触发与回退巡检', async () => {
+  const { PlayAutonomyScheduler } = await import('../dist/play/autonomy-scheduler.js');
+  const { SelfScheduleStore } = await import('../dist/autonomy/self-schedule-store.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+
+  const dir = mkdtempSync(join(tmpdir(), 'wisp-play-self-sched-'));
+  try {
+    let nowMs = Date.UTC(2026, 11, 24, 23, 0, 0);
+    const clock = { wallNow: () => nowMs, advance: (ms) => { nowMs += ms; } };
+    const timerHarness = createFakeTimerHarness(clock);
+    const dispatched = [];
+    const selfStore = new SelfScheduleStore({ dataDir: dir, now: () => nowMs });
+    const entityId = '22222222-2222-4222-8222-222222222222';
+    const scheduler = new PlayAutonomyScheduler(
+      {
+        now: () => nowMs,
+        setTimer: (fn, ms) => timerHarness.setTimer(fn, ms),
+        clearTimer: (h) => timerHarness.clearTimer(h),
+        isGateRunning: () => true,
+        isEntityInactive: () => false,
+        hasActiveWorld: () => true,
+        hasEntityScope: () => true,
+        dispatchMainTrigger: async (_eid, input) => {
+          dispatched.push(input);
+          return { status: 'silent', turnId: `t-${dispatched.length}`, externalSpeeches: [] };
+        },
+        getIncrementalActions: () => [],
+        latestActionSeq: () => 0,
+        selfScheduleStore: selfStore,
+      },
+      { enabled: true, activeIntervalMs: 25_000, jitterRatio: 0 },
+    );
+
+    scheduler.onSessionStart({
+      entityId,
+      pluginId: 'wisp-plugin-alpha',
+      worldKey: 'world-one',
+      worldLabel: '世界一号',
+    });
+    eq('无自定闹钟时默认按 25s 兜底巡检排程', timerHarness.activeList()[0]?.delayMs, 25_000);
+
+    // 设定 120s 自定闹钟 -> 立刻重排为 120_000ms，且行动记录不得缩短回 25s
+    await selfStore.set(entityId, {
+      scope: 'play',
+      prompt: '去看看刚种下的东西怎么样了',
+      delayMs: 120_000,
+      pluginId: 'wisp-plugin-alpha',
+      worldKey: 'world-one',
+    });
+    scheduler.onSelfScheduleUpdated(entityId);
+    eq('设定 120s 闹钟后调度器即时重排至 120000ms', timerHarness.activeList()[0]?.delayMs, 120_000);
+
+    scheduler.onActionRecorded(entityId, {
+      seq: 1,
+      pluginId: 'wisp-plugin-alpha',
+      activityName: 'scout',
+      kind: 'task',
+      summary: '顺路逛逛',
+      outcome: 'completed',
+      count: 1,
+      salience: 'high',
+      firstAtMs: nowMs,
+      lastAtMs: nowMs,
+    });
+    eq('新行动日志不得覆盖自定 120s 闹钟', timerHarness.activeList()[0]?.delayMs, 120_000);
+
+    // 模拟重启进入同一世界 -> 保留剩余时间
+    clock.advance(40_000);
+    scheduler.onSessionEnd(entityId, 'wisp-plugin-alpha');
+    scheduler.onSessionStart({
+      entityId,
+      pluginId: 'wisp-plugin-alpha',
+      worldKey: 'world-one',
+      worldLabel: '世界一号',
+    });
+    eq('重启重入同一世界后保留剩余 80000ms', timerHarness.activeList()[0]?.delayMs, 80_000);
+
+    // 到达时间触发 -> 唤醒文案携带自写 prompt 且消费闹钟
+    await timerHarness.fireNext();
+    eq('触发 1 次唤醒', dispatched.length, 1);
+    assert.ok(
+      dispatched[0].content.includes('去看看刚种下的东西怎么样了'),
+      `唤醒消息应包含自写 prompt: ${dispatched[0].content}`,
+    );
+    for (let w = 0; w < 20 && selfStore.getCached(entityId, 'play') !== null; w += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    eq('触发后闹钟已消费清空', selfStore.getCached(entityId, 'play'), null);
+    eq('未重新定闹钟时自动回退 25s 巡检兜底', timerHarness.activeList()[0]?.delayMs, 25_000);
+
+    // 切入不同世界时清理旧世界闹钟
+    await selfStore.set(entityId, {
+      scope: 'play',
+      prompt: '属于旧世界的闹钟',
+      delayMs: 90_000,
+      pluginId: 'wisp-plugin-alpha',
+      worldKey: 'world-one',
+    });
+    scheduler.onSessionEnd(entityId, 'wisp-plugin-alpha');
+    scheduler.onSessionStart({
+      entityId,
+      pluginId: 'wisp-plugin-alpha',
+      worldKey: 'world-two',
+      worldLabel: '世界二号',
+    });
+    eq('切到不同世界后按常规 25s 兜底巡检排程', timerHarness.activeList()[0]?.delayMs, 25_000);
+    scheduler.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await runCase('11. 桌面群聊严格隔离游戏退避/上下文，且 group_say 不计入游戏未回应计数', async () => {
+  const h = await createFullHarness();
+  try {
+    const { entityId, scope } = await h.attachEntity('群聊隔离测试');
+    const fake = makeFakeGameAdapter({
+      pluginId: 'wisp-plugin-group-iso',
+      gameId: 'game-group-iso',
+      playbook: {
+        getIndex: () => ({
+          topics: [{ sectionId: 'basics', title: '基础', summary: '测试章节' }],
+        }),
+        getSection: () => null,
+      },
+    });
+    h.host.rootCtx.play.registerGame(fake.adapter);
+    await h.joinWorldForEntity(entityId, fake, '隔离测试服', { host: '10.0.9.1', port: 25565 });
+
+    // 设定一个活跃游戏目标 & 写入一条行动记录 & 进入主动发言退避
+    const [setGoalRes] = await h.tools.executeBatch(
+      [
+        {
+          callId: 'grp-iso-goal-1',
+          name: 'play_set_goal',
+          arguments: {
+            title: '往西北方向探路',
+            source: 'self',
+            steps: [{ id: 's1', label: '插路标向前探查' }],
+          },
+        },
+      ],
+      (call) => ({
+        entityId,
+        loopId: 'main',
+        loopKind: 'main',
+        turnId: 't-grp-iso-goal',
+        trigger: makeTrigger(),
+        callId: call.callId,
+        stamp: h.makeStamp(entityId),
+        signal: new AbortController().signal,
+        memory: scope.memory,
+        concludeTurn: () => {},
+        deferContext: () => {},
+        recordExternalSpeech: () => {},
+      }),
+      scope.ctx,
+    );
+    eq('play_set_goal 无错', setGoalRes.isError, false);
+    h.host.rootCtx.play.recordAction({
+      entityId,
+      pluginId: fake.adapter.pluginId,
+      kind: 'task',
+      activityName: 'scout',
+      summary: '往西北走',
+      outcome: 'completed',
+    });
+
+    // 连续触发 3 次自主游戏内发言以进入 helpGate backoff（用真实 consumeAuthorizedEvent 授权，走 onMainTurnCommitted）
+    for (let i = 0; i < 3; i += 1) {
+      h.autonomyScheduler.onMainTurnCommitted(
+        {
+          entityId,
+          turnId: `auto-spk-${i}`,
+          eventId: `evt-auto-${i}`,
+          loopId: 'main',
+          loopKind: 'main',
+          trigger: makeTrigger({
+            eventId: `evt-auto-${i}`,
+            sourceKind: 'external',
+          }),
+          outcome: {
+            turnId: `auto-spk-${i}`,
+            eventId: `evt-auto-${i}`,
+            loopId: 'main',
+            loopKind: 'main',
+            status: 'responded',
+            text: null,
+            externalSpeeches: [{ channel: 'game:chat', text: '喂', recordedAtMs: h.clock.wallNow() }],
+            stepsUsed: 1,
+          },
+          committedAtMs: h.clock.wallNow(),
+        },
+        { isPlayerInteraction: false },
+      );
+    }
+    // 使用真实 helpGate 判定：确保对普通非群聊/非玩家触发时确处于退避或受限态
+    const providers = h.prompts.listContextProviders('main', scope.ctx);
+    const byName = new Map(providers.map((p) => [p.name, p]));
+    const groupTrigger = makeTrigger({
+      sourceKind: 'external',
+      content: '[群聊] @测试 慢慢玩哦',
+      meta: { channel: 'group', groupId: 'room-1', inWorldSession: false },
+    });
+
+    // 直接断言 group 回合下各上下文严格隔离
+    eq('group 回合 play-autonomy-guidance 返回 null', await byName.get('play-autonomy-guidance').render(scope, groupTrigger), null);
+    eq('group 回合 play-playbook-index 返回 null', await byName.get('play-playbook-index').render(scope, groupTrigger), null);
+    eq('group 回合 play-world-board 返回 null', await byName.get('play-world-board').render(scope, groupTrigger), null);
+    eq('group 回合 play-action-recent 返回 null', await byName.get('play-action-recent').render(scope, groupTrigger), null);
+    const groupGoalText = await byName.get('play-goal').render(scope, groupTrigger);
+    assert.ok(
+      typeof groupGoalText === 'string' &&
+        groupGoalText.includes('[后台游戏简况]') &&
+        groupGoalText.includes('往西北方向探路') &&
+        groupGoalText.includes('用户未必在游戏里'),
+      `group 回合 play-goal 应仅返回单行后台简况，实际: ${String(groupGoalText)}`,
+    );
+
+    // 验证 group_say（channel='group:room-1'）不累加游戏内未回应发言计数
+    const beforeGate = h.autonomyScheduler.helpGateOf(entityId);
+    h.autonomyScheduler.onMainTurnCommitted(
+      {
+        entityId,
+        turnId: 'grp-turn-1',
+        eventId: 'evt-grp-1',
+        loopId: 'main',
+        loopKind: 'main',
+        trigger: makeTrigger({
+          eventId: 'evt-grp-1',
+          sourceKind: 'external',
+          meta: { channel: 'group', groupId: 'room-1', inWorldSession: false },
+        }),
+        outcome: {
+          turnId: 'grp-turn-1',
+          eventId: 'evt-grp-1',
+          loopId: 'main',
+          loopKind: 'main',
+          status: 'responded',
+          text: null,
+          externalSpeeches: [
+            { channel: 'group:room-1', text: '嗯嗯，我在呢~', recordedAtMs: h.clock.wallNow() },
+          ],
+          stepsUsed: 1,
+        },
+        committedAtMs: h.clock.wallNow(),
+      },
+      { isPlayerInteraction: false },
+    );
+    const afterGate = h.autonomyScheduler.helpGateOf(entityId);
+    eq('group_say 不增加游戏未回应计数', afterGate.unansweredCount, beforeGate.unansweredCount);
+
+    // 群聊回合内工具隔离：游玩中仅放行 play_leave_world，其余 play_* 工具继续隐藏；退出后 play_leave_world 也隐藏
+    const groupToolsInWorld = await h.tools.listVisible({
+      scope,
+      loopId: 'main',
+      loopKind: 'main',
+      trigger: groupTrigger,
+    });
+    const groupToolNames = new Set(groupToolsInWorld.map((t) => t.name));
+    eq('游玩中群聊回合可见 play_leave_world', groupToolNames.has('play_leave_world'), true);
+    for (const hiddenTool of [
+      'play_join_world',
+      'play_set_goal',
+      'play_update_goal',
+      'play_world_notes_query',
+      'play_world_board',
+      'play_consult_playbook',
+    ]) {
+      eq(`群聊回合隐藏 ${hiddenTool}`, groupToolNames.has(hiddenTool), false);
+    }
+
+    const [leaveRes] = await h.tools.executeBatch(
+      [{ callId: 'grp-leave-1', name: 'play_leave_world', arguments: { reason: 'user_asked_in_group' } }],
+      (call) => ({
+        entityId,
+        loopId: 'main',
+        loopKind: 'main',
+        turnId: 'grp-turn-leave',
+        trigger: groupTrigger,
+        callId: call.callId,
+        stamp: h.makeStamp(entityId),
+        signal: new AbortController().signal,
+        memory: scope.memory,
+        concludeTurn: () => {},
+        deferContext: () => {},
+        recordExternalSpeech: () => {},
+      }),
+      scope.ctx,
+    );
+    eq('群聊回合执行 play_leave_world 无错', leaveRes.isError, false);
+    assert.ok(
+      String(leaveRes.content || '').includes('已离开当前游戏世界') ||
+        String(leaveRes.content || '').includes('idle'),
+      `群聊回合 play_leave_world 应成功离服，实际: ${String(leaveRes.content)}`,
+    );
+
+    const groupToolsAfterLeave = await h.tools.listVisible({
+      scope,
+      loopId: 'main',
+      loopKind: 'main',
+      trigger: groupTrigger,
+    });
+    eq(
+      '离服后群聊回合隐藏 play_leave_world',
+      groupToolsAfterLeave.some((t) => t.name === 'play_leave_world'),
+      false,
+    );
+  } finally {
+    await h.destroy();
+  }
+});
+
 const ok = summary('MK15 play-autonomy-m1a');
 process.exitCode = ok ? exitCodeForFailures() : 1;

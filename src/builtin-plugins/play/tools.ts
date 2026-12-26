@@ -1891,7 +1891,10 @@ export function registerPlayTools(
         return true;
       }
 
-      if (restrictCtx.trigger.meta['channel'] === 'group') {
+      if (
+        restrictCtx.trigger.meta['channel'] === 'group' &&
+        tool.name !== PLAY_LEAVE_WORLD_TOOL
+      ) {
         return false;
       }
 

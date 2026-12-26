@@ -902,8 +902,10 @@
    *
    * @param {any} schema
    * @param {Record<string, any> | null | undefined} currentConfig
+   * @param {{ acpProfiles?: any[] }} [options]
    */
-  function renderSchemaForm(schema, currentConfig) {
+  function renderSchemaForm(schema, currentConfig, options) {
+    const opts = options && typeof options === 'object' ? options : {};
     const container = el('div', 'schema-form');
     const configObj =
       currentConfig && typeof currentConfig === 'object' && !Array.isArray(currentConfig)
@@ -979,6 +981,48 @@
           placeholder: wasConfigured ? '已配置（留空保持不变）' : '请输入密钥',
         });
         input.value = '';
+        append(wrap, [label, input]);
+      } else if (propSchema.format === 'acp-profile') {
+        kind = 'acpProfile';
+        const label = el('label', null, labelText);
+        attrs(label, { for: inputId });
+        input = el('select');
+        attrs(input, { id: inputId, name: propName, 'data-field-input': propName });
+        attrs(wrap, { 'data-schema-kind': 'acp-profile' });
+
+        const blank = el('option', null, '默认（使用角色自身 API）');
+        attrs(blank, { value: '' });
+        input.appendChild(blank);
+
+        const rawProfiles = Array.isArray(opts.acpProfiles)
+          ? opts.acpProfiles
+          : Array.isArray(wisp.store.get('acpProfiles'))
+            ? wisp.store.get('acpProfiles')
+            : [];
+        const seenIds = new Set();
+        for (const p of rawProfiles) {
+          if (!p || typeof p !== 'object' || p.enabled !== true || typeof p.id !== 'string') continue;
+          seenIds.add(p.id);
+          const metaParts = [];
+          if (p.model) metaParts.push(String(p.model));
+          if (p.thoughtLevel) metaParts.push(String(p.thoughtLevel));
+          const suffix = metaParts.length > 0 ? ' · ' + metaParts.join(' · ') : '';
+          const opt = el('option', null, String(p.displayName || p.id) + suffix);
+          attrs(opt, { value: p.id });
+          input.appendChild(opt);
+        }
+        const targetVal =
+          typeof curVal === 'string'
+            ? curVal
+            : typeof propSchema.default === 'string'
+              ? propSchema.default
+              : '';
+        if (targetVal !== '' && !seenIds.has(targetVal)) {
+          const stale = el('option', null, targetVal + '（当前未启用，将回退角色 API）');
+          attrs(stale, { value: targetVal });
+          input.appendChild(stale);
+        }
+        input.value = targetVal;
         append(wrap, [label, input]);
       } else if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
         kind = 'enum';
@@ -1212,6 +1256,11 @@
           } else if (def.required) {
             throw new Error('字段「' + def.label + '」必填');
           }
+          continue;
+        }
+
+        if (def.kind === 'acpProfile') {
+          nextConfig[def.name] = String(def.input.value ?? '');
           continue;
         }
 

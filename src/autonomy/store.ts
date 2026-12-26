@@ -16,11 +16,15 @@ import { isUuid } from '../kernel/state.js';
 
 export const MIN_AUTONOMY_INTERVAL_MIN = 3;
 export const MAX_AUTONOMY_INTERVAL_MIN = 240;
+export const MIN_SELF_SCHEDULE_MIN = 1;
+export const MAX_SELF_SCHEDULE_MIN = 720;
 
 export interface CompanionAutonomyConfig {
   readonly schemaVersion: 1;
   readonly enabled: boolean;
   readonly intervalMinutes: number;
+  readonly selfScheduleMinMinutes: number;
+  readonly selfScheduleMaxMinutes: number;
   readonly allowGroupChat: boolean;
   readonly allowDirectMessage: boolean;
   readonly allowJoinGame: boolean;
@@ -37,6 +41,8 @@ export const DEFAULT_COMPANION_AUTONOMY: CompanionAutonomyConfig = Object.freeze
   schemaVersion: 1,
   enabled: false,
   intervalMinutes: 20,
+  selfScheduleMinMinutes: MIN_SELF_SCHEDULE_MIN,
+  selfScheduleMaxMinutes: MAX_SELF_SCHEDULE_MIN,
   allowGroupChat: true,
   allowDirectMessage: true,
   allowJoinGame: true,
@@ -71,6 +77,19 @@ function validateInterval(raw: unknown): number {
   return raw;
 }
 
+function validateSelfScheduleBound(raw: unknown, field: string): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) {
+    throw new WispError('INVALID_PARAMS', `${field} 必须是整数`);
+  }
+  if (raw < MIN_SELF_SCHEDULE_MIN || raw > MAX_SELF_SCHEDULE_MIN) {
+    throw new WispError(
+      'INVALID_PARAMS',
+      `${field} 需在 ${String(MIN_SELF_SCHEDULE_MIN)}–${String(MAX_SELF_SCHEDULE_MIN)} 之间`,
+    );
+  }
+  return raw;
+}
+
 function validateOptionalHour(raw: unknown, field: string): number | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 23) {
@@ -89,12 +108,25 @@ function normalizeStoredConfig(raw: unknown): CompanionAutonomyConfig {
     intervalRaw <= MAX_AUTONOMY_INTERVAL_MIN
       ? intervalRaw
       : DEFAULT_COMPANION_AUTONOMY.intervalMinutes;
+  const parseSelfBound = (v: unknown, fallback: number): number =>
+    typeof v === 'number' &&
+    Number.isInteger(v) &&
+    v >= MIN_SELF_SCHEDULE_MIN &&
+    v <= MAX_SELF_SCHEDULE_MIN
+      ? v
+      : fallback;
+  const rawSelfMin = parseSelfBound(raw['selfScheduleMinMinutes'], MIN_SELF_SCHEDULE_MIN);
+  const rawSelfMax = parseSelfBound(raw['selfScheduleMaxMinutes'], MAX_SELF_SCHEDULE_MIN);
+  const selfScheduleMinMinutes = rawSelfMin <= rawSelfMax ? rawSelfMin : MIN_SELF_SCHEDULE_MIN;
+  const selfScheduleMaxMinutes = rawSelfMin <= rawSelfMax ? rawSelfMax : MAX_SELF_SCHEDULE_MIN;
   const parseHour = (v: unknown): number | null =>
     typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 23 ? v : null;
   return Object.freeze({
     schemaVersion: 1,
     enabled: raw['enabled'] === true,
     intervalMinutes,
+    selfScheduleMinMinutes,
+    selfScheduleMaxMinutes,
     allowGroupChat: typeof raw['allowGroupChat'] === 'boolean' ? raw['allowGroupChat'] : true,
     allowDirectMessage:
       typeof raw['allowDirectMessage'] === 'boolean' ? raw['allowDirectMessage'] : true,
@@ -180,6 +212,20 @@ export class CompanionAutonomyStore {
     }
     return this.#runSerial(entityId, async () => {
       const current = this.#cache.get(entityId) ?? (await this.#readUnlocked(entityId));
+      const nextSelfMin =
+        patch.selfScheduleMinMinutes === undefined
+          ? current.selfScheduleMinMinutes
+          : validateSelfScheduleBound(patch.selfScheduleMinMinutes, 'selfScheduleMinMinutes');
+      const nextSelfMax =
+        patch.selfScheduleMaxMinutes === undefined
+          ? current.selfScheduleMaxMinutes
+          : validateSelfScheduleBound(patch.selfScheduleMaxMinutes, 'selfScheduleMaxMinutes');
+      if (nextSelfMin > nextSelfMax) {
+        throw new WispError(
+          'INVALID_PARAMS',
+          'selfScheduleMinMinutes 不能大于 selfScheduleMaxMinutes',
+        );
+      }
       const next: CompanionAutonomyConfig = Object.freeze({
         schemaVersion: 1,
         enabled: patch.enabled === undefined ? current.enabled : Boolean(patch.enabled),
@@ -187,6 +233,8 @@ export class CompanionAutonomyStore {
           patch.intervalMinutes === undefined
             ? current.intervalMinutes
             : validateInterval(patch.intervalMinutes),
+        selfScheduleMinMinutes: nextSelfMin,
+        selfScheduleMaxMinutes: nextSelfMax,
         allowGroupChat:
           patch.allowGroupChat === undefined ? current.allowGroupChat : Boolean(patch.allowGroupChat),
         allowDirectMessage:

@@ -272,7 +272,7 @@
     }
   }
 
-  function openConfigDrawer(plugin) {
+  async function openConfigDrawer(plugin) {
     state.configuringPlugin = plugin;
     const title = wisp.maybeById('plugin-form-title');
     if (title) {
@@ -285,10 +285,31 @@
         (plugin.version ? ' · v' + String(plugin.version) : '');
     }
 
+    let acpProfiles = Array.isArray(wisp.store.get('acpProfiles'))
+      ? wisp.store.get('acpProfiles')
+      : [];
+    if (
+      wisp.api &&
+      wisp.api.providers &&
+      typeof wisp.api.providers.acpList === 'function'
+    ) {
+      try {
+        const acpData = wisp.unwrap(await wisp.api.providers.acpList());
+        if (acpData && Array.isArray(acpData.profiles)) {
+          acpProfiles = acpData.profiles;
+          wisp.store.set('acpProfiles', acpProfiles);
+        }
+      } catch {
+        /* 拉取失败不阻断插件配置抽屉打开 */
+      }
+    }
+
+    if (state.configuringPlugin !== plugin) return;
+
     const host = wisp.maybeById('plugin-form-fields');
     if (host) {
       clear(host);
-      state.activeForm = renderSchemaForm(plugin.configSchema, plugin.config);
+      state.activeForm = renderSchemaForm(plugin.configSchema, plugin.config, { acpProfiles });
       host.appendChild(state.activeForm.element);
     }
 

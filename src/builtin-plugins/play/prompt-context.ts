@@ -428,6 +428,19 @@ export function registerPlayAutonomyPromptContexts(
     return active;
   };
 
+  const isNonWorldGroupTurn = (
+    trigger: TriggerEnvelope | undefined,
+    absorbed?: readonly TriggerEnvelope[],
+  ): boolean => {
+    const all = [
+      ...(trigger !== undefined ? [trigger] : []),
+      ...(absorbed ?? []),
+    ];
+    return all.some(
+      (t) => t.meta['channel'] === 'group' || t.meta['inWorldSession'] === false,
+    );
+  };
+
   const disposeGoal =
     deps.goals === undefined
       ? () => {}
@@ -435,10 +448,18 @@ export function registerPlayAutonomyPromptContexts(
           name: PLAY_GOAL_CONTEXT_NAME,
           order: PLAY_GOAL_CONTEXT_ORDER,
           loops: ['main'],
-          render(scope: EntityScope): string | null {
+          render(
+            scope: EntityScope,
+            trigger: TriggerEnvelope,
+            renderCtx?: { readonly absorbedTriggers?: readonly TriggerEnvelope[] },
+          ): string | null {
             const active = resolveVerifiedActiveWorld(scope.entityId);
             if (active === null) return null;
             const goal = deps.goals!.read(scope.entityId, active.pluginId);
+            if (isNonWorldGroupTurn(trigger, renderCtx?.absorbedTriggers)) {
+              if (goal === null || isPlayGoalCompleted(goal)) return null;
+              return `[后台游戏简况] 你此刻正挂在游戏世界里（当前目标：${goal.title}）；本回合是桌面文字群聊，仅作聊天背景参考，用户未必在游戏里。`;
+            }
             return renderPlayGoalContext(goal, deps.now?.(), deps.goals?.staleThresholdMs);
           },
         });
@@ -447,7 +468,12 @@ export function registerPlayAutonomyPromptContexts(
     name: PLAY_PLAYBOOK_INDEX_CONTEXT_NAME,
     order: PLAY_PLAYBOOK_INDEX_CONTEXT_ORDER,
     loops: ['main'],
-    async render(scope: EntityScope): Promise<string | null> {
+    async render(
+      scope: EntityScope,
+      trigger: TriggerEnvelope,
+      renderCtx?: { readonly absorbedTriggers?: readonly TriggerEnvelope[] },
+    ): Promise<string | null> {
+      if (isNonWorldGroupTurn(trigger, renderCtx?.absorbedTriggers)) return null;
       const resolved = resolveActivePlaybook(deps.broker, deps.registry, scope.entityId);
       if (resolved === null) return null;
       const index = await fetchPlaybookIndexSafe(
@@ -476,6 +502,7 @@ export function registerPlayAutonomyPromptContexts(
             trigger: TriggerEnvelope,
             renderCtx?: { readonly absorbedTriggers?: readonly TriggerEnvelope[] },
           ): Promise<string | null> {
+            if (isNonWorldGroupTurn(trigger, renderCtx?.absorbedTriggers)) return null;
             const active = resolveVerifiedActiveWorld(scope.entityId);
             if (active === null) return null;
             const isPeerTurn =
@@ -495,7 +522,12 @@ export function registerPlayAutonomyPromptContexts(
     order: PLAY_ACTION_RECENT_CONTEXT_ORDER,
     loops: ['main'],
     stepRefresh: 'turn-start-only',
-    render(scope: EntityScope, trigger: TriggerEnvelope): string | null {
+    render(
+      scope: EntityScope,
+      trigger: TriggerEnvelope,
+      renderCtx?: { readonly absorbedTriggers?: readonly TriggerEnvelope[] },
+    ): string | null {
+      if (isNonWorldGroupTurn(trigger, renderCtx?.absorbedTriggers)) return null;
       const active = deps.broker.activeWorldOf(scope.entityId);
       if (active === null || active.bodyId === null) return null;
       const entries = deps.actionLogs.recentForPrompt(
@@ -529,6 +561,7 @@ export function registerPlayAutonomyPromptContexts(
     ): string | null {
       const active = resolveVerifiedActiveWorld(scope.entityId);
       if (active === null) return null;
+      if (isNonWorldGroupTurn(trigger, renderCtx?.absorbedTriggers)) return null;
       const allTriggers = [trigger, ...(renderCtx?.absorbedTriggers ?? [])];
       // 用户直接发话（ui-user / 步间吸收的 ui-user / 游戏玩家账号）及同伴互聊（peer）永远不受自主求助节流文案约束。
       if (
@@ -606,7 +639,7 @@ export function registerPlayAutonomyPromptContexts(
         );
       } else {
         lines.push(
-          '当前为自发念头时刻（用户指令优先 player > self）：顺着当前世界状态和自己的想法自行决定是否行动；闲着或同类日常重复太久时可以大胆发散、翻翻 play_consult_playbook 换点新鲜方向，也可以顺手推进一项远期企划的前置里程碑或在 play_world_board(kind="project") 立个长远企划慢慢攒，想保持安静就调用 stay_silent。',
+          '当前为自发念头时刻（用户指令优先 player > self）：顺着当前世界状态和自己的想法自行决定是否行动；闲着或同类日常重复太久时可以大胆发散、翻翻 play_consult_playbook 换点新鲜方向，也可以顺手推进一项远期企划的前置里程碑或在 play_world_board(kind="project") 立个长远企划慢慢攒；想自己决定多久后再思考（15–600 秒）并写下念头，可调用 schedule_next_thought（不设则由巡检兜底），想保持安静就调用 stay_silent。',
         );
       }
       return lines.join('\n');

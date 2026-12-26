@@ -91,6 +91,9 @@ import {
   projectProviderAuthLogin,
   projectProviderAuthCancel,
   projectProviderAuthLogout,
+  projectAcpList,
+  projectAcpProbeResult,
+  projectAcpRemoveResult,
   projectResolveContext,
   projectResume,
 } from './projection.js';
@@ -4364,6 +4367,86 @@ function registerIpc(): void {
     );
   });
 
+  // ---- 外部 CLI / ACP 代理（五条固定通道，挂在 providers 下不增加顶层键）----
+  handle(IPC.acpList, async () => {
+    return ok(projectAcpList(await rpc('acp.list', {})));
+  });
+
+  handle(IPC.acpDetect, async () => {
+    return ok(projectAcpList(await rpc('acp.detect', {})));
+  });
+
+  handle(IPC.acpProbe, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const id = requireString(raw['id'], 'id', 64);
+    return ok(projectAcpProbeResult(await rpc('acp.probe', { id })));
+  });
+
+  handle(IPC.acpSave, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const allowed = new Set([
+      'id',
+      'presetId',
+      'displayName',
+      'enabled',
+      'command',
+      'args',
+      'model',
+      'thoughtLevel',
+      'timeoutMs',
+    ]);
+    for (const k of Object.keys(raw)) {
+      if (!allowed.has(k)) {
+        throw new Error(`acpSave 含未知字段：${k}`);
+      }
+    }
+    const id = requireString(raw['id'], 'id', 64);
+    const displayName = requireString(raw['displayName'], 'displayName', 80);
+    if (typeof raw['enabled'] !== 'boolean') {
+      throw new Error('enabled 必须是布尔值');
+    }
+    const command = requireString(raw['command'], 'command', 256);
+    if (!Array.isArray(raw['args']) || raw['args'].length > 32) {
+      throw new Error('args 必须是 <= 32 项的字符串数组');
+    }
+    const args = raw['args'].map((item, idx) => requireString(item, `args[${idx}]`, 256));
+    const params: Record<string, unknown> = {
+      id,
+      displayName,
+      enabled: raw['enabled'],
+      command,
+      args,
+    };
+    if (raw['presetId'] !== undefined) {
+      const presetId = requireString(raw['presetId'], 'presetId', 32);
+      if (!['agy', 'claude', 'codex', 'gemini', 'opencode', 'custom'].includes(presetId)) {
+        throw new Error('presetId 非法');
+      }
+      params['presetId'] = presetId;
+    }
+    if (raw['model'] !== undefined) {
+      params['model'] = raw['model'] === null ? null : requireString(raw['model'], 'model', 128);
+    }
+    if (raw['thoughtLevel'] !== undefined) {
+      params['thoughtLevel'] =
+        raw['thoughtLevel'] === null ? null : requireString(raw['thoughtLevel'], 'thoughtLevel', 64);
+    }
+    if (raw['timeoutMs'] !== undefined) {
+      const t = raw['timeoutMs'];
+      if (typeof t !== 'number' || !Number.isFinite(t)) {
+        throw new Error('timeoutMs 必须是有限数值');
+      }
+      params['timeoutMs'] = Math.max(30_000, Math.min(1_800_000, Math.round(t)));
+    }
+    return ok(projectAcpProbeResult(await rpc('acp.save', params)));
+  });
+
+  handle(IPC.acpRemove, async (_event, payload) => {
+    const raw = requireObject(payload);
+    const id = requireString(raw['id'], 'id', 64);
+    return ok(projectAcpRemoveResult(await rpc('acp.remove', { id })));
+  });
+
   // ---- 实体（本轮只读 + 创建，详情留给 T6）----
   handle(IPC.entityList, async () => ok(projectEntityList(await rpc('entity.list', {}))));
 
@@ -4783,6 +4866,22 @@ function registerIpc(): void {
         throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'intervalMinutes 需为 3–240 的整数', {});
       }
       params['intervalMinutes'] = v;
+    }
+    for (const boundKey of ['selfScheduleMinMinutes', 'selfScheduleMaxMinutes'] as const) {
+      if (raw[boundKey] !== undefined) {
+        const v = raw[boundKey];
+        if (typeof v !== 'number' || !Number.isInteger(v) || v < 1 || v > 720) {
+          throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', `${boundKey} 需为 1–720 的整数`, {});
+        }
+        params[boundKey] = v;
+      }
+    }
+    if (
+      params['selfScheduleMinMinutes'] !== undefined &&
+      params['selfScheduleMaxMinutes'] !== undefined &&
+      (params['selfScheduleMinMinutes'] as number) > (params['selfScheduleMaxMinutes'] as number)
+    ) {
+      throw new KernelClientError('DESKTOP_PROTOCOL_ERROR', 'selfScheduleMinMinutes 不能大于 selfScheduleMaxMinutes', {});
     }
     for (const hourKey of ['quietHoursStart', 'quietHoursEnd'] as const) {
       if (raw[hourKey] !== undefined) {

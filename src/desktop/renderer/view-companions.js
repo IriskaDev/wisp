@@ -274,6 +274,7 @@
     /** 当前选中伙伴的自主活动配置 */
     /** @type {any|null} */
     autonomy: null,
+    autonomyNextWakeup: null,
     /** 群聊弹窗模式：create / edit */
     groupModalMode: 'create',
   };
@@ -1204,6 +1205,8 @@
   let playStateSeq = 0;
   /** 实体级游玩配置请求序号（切人后丢弃迟到回包）。 */
   let entityConfigSeq = 0;
+  /** 当前选中伙伴下用户已展开的「游玩插件配置」pluginId 集合（切人时清空）。 */
+  const openEntityConfigPlugins = new Set();
 
   function scheduleMemoryFilter(entityId, rawQuery) {
     const query = String(rawQuery || '').trim();
@@ -2380,6 +2383,8 @@
     const cfg = state.autonomy || {
       enabled: false,
       intervalMinutes: 20,
+      selfScheduleMinMinutes: 1,
+      selfScheduleMaxMinutes: 720,
       allowGroupChat: true,
       allowDirectMessage: true,
       allowJoinGame: true,
@@ -2390,6 +2395,9 @@
     const statusEl = wisp.maybeById('ed-autonomy-status');
     const optsEl = wisp.maybeById('ed-autonomy-opts');
     const intervalEl = wisp.maybeById('ed-autonomy-interval');
+    const selfMinEl = wisp.maybeById('ed-autonomy-self-min');
+    const selfMaxEl = wisp.maybeById('ed-autonomy-self-max');
+    const selfNextEl = wisp.maybeById('ed-autonomy-self-next');
     const groupEl = wisp.maybeById('ed-autonomy-group');
     const dmEl = wisp.maybeById('ed-autonomy-dm');
     const playEl = wisp.maybeById('ed-autonomy-play');
@@ -2403,11 +2411,26 @@
     }
     if (optsEl) optsEl.classList.toggle('is-hidden', !cfg.enabled);
     if (intervalEl) intervalEl.value = String(cfg.intervalMinutes || 20);
+    if (selfMinEl) selfMinEl.value = String(cfg.selfScheduleMinMinutes || 1);
+    if (selfMaxEl) selfMaxEl.value = String(cfg.selfScheduleMaxMinutes || 720);
     if (groupEl) groupEl.checked = cfg.allowGroupChat !== false;
     if (dmEl) dmEl.checked = cfg.allowDirectMessage !== false;
     if (playEl) playEl.checked = cfg.allowJoinGame !== false;
     if (qsEl) qsEl.value = cfg.quietHoursStart === null || cfg.quietHoursStart === undefined ? '' : String(cfg.quietHoursStart);
     if (qeEl) qeEl.value = cfg.quietHoursEnd === null || cfg.quietHoursEnd === undefined ? '' : String(cfg.quietHoursEnd);
+    if (selfNextEl) {
+      const nw = state.autonomyNextWakeup;
+      if (nw && typeof nw.fireAtMs === 'number' && nw.prompt) {
+        const dt = new Date(nw.fireAtMs);
+        const hh = String(dt.getHours()).padStart(2, '0');
+        const mm = String(dt.getMinutes()).padStart(2, '0');
+        selfNextEl.textContent = '下次自定思考：' + hh + ':' + mm + '「' + nw.prompt + '」';
+        selfNextEl.classList.remove('is-hidden');
+      } else {
+        selfNextEl.textContent = '';
+        selfNextEl.classList.add('is-hidden');
+      }
+    }
   }
 
   async function loadAutonomy(entityId) {
@@ -2418,6 +2441,7 @@
       if (seq !== loadAutonomySeq || entityId !== state.selectedId) return;
       if (res && res.ok && res.value && res.value.config) {
         state.autonomy = res.value.config;
+        state.autonomyNextWakeup = res.value.nextSelfWakeup || null;
         renderAutonomyCard();
       }
     } catch {
@@ -2431,6 +2455,8 @@
     const msgEl = wisp.maybeById('ed-autonomy-msg');
     const enabledEl = wisp.maybeById('ed-autonomy-enabled');
     const intervalEl = wisp.maybeById('ed-autonomy-interval');
+    const selfMinEl = wisp.maybeById('ed-autonomy-self-min');
+    const selfMaxEl = wisp.maybeById('ed-autonomy-self-max');
     const groupEl = wisp.maybeById('ed-autonomy-group');
     const dmEl = wisp.maybeById('ed-autonomy-dm');
     const playEl = wisp.maybeById('ed-autonomy-play');
@@ -2444,12 +2470,17 @@
       return Number.isInteger(n) && n >= 0 && n <= 23 ? n : null;
     };
     const intervalNum = intervalEl ? Math.min(240, Math.max(3, Math.trunc(Number(intervalEl.value) || 20))) : 20;
+    let selfMinNum = selfMinEl ? Math.min(720, Math.max(1, Math.trunc(Number(selfMinEl.value) || 1))) : 1;
+    let selfMaxNum = selfMaxEl ? Math.min(720, Math.max(1, Math.trunc(Number(selfMaxEl.value) || 720))) : 720;
+    if (selfMinNum > selfMaxNum) selfMaxNum = selfMinNum;
     try {
       const data = wisp.unwrap(
         await wisp.api.chat.autonomySet({
           entityId: entityId,
           enabled: Boolean(enabledEl && enabledEl.checked),
           intervalMinutes: intervalNum,
+          selfScheduleMinMinutes: selfMinNum,
+          selfScheduleMaxMinutes: selfMaxNum,
           allowGroupChat: Boolean(!groupEl || groupEl.checked),
           allowDirectMessage: Boolean(!dmEl || dmEl.checked),
           allowJoinGame: Boolean(!playEl || playEl.checked),
@@ -2459,6 +2490,7 @@
       );
       if (entityId === state.selectedId && data && data.config) {
         state.autonomy = data.config;
+        state.autonomyNextWakeup = data.nextSelfWakeup !== undefined ? data.nextSelfWakeup : state.autonomyNextWakeup;
         renderAutonomyCard();
         if (msgEl) msgEl.textContent = '已保存';
       }
@@ -2679,8 +2711,19 @@
   function renderInspectorPlay() {
     const list = wisp.byId('insp-play-list');
     clear(list);
-    // 配置区随「游玩」页签一起重绘：没选人时不该残留上一位伙伴的插件列表
-    renderEntityConfig();
+    // 定期游玩态轮询也会调 `renderInspectorPlay()`；绝不能无条件整区重建配置表单，
+    // 否则用户刚展开的 `<details>` 与输入到一半的内容会被轮询瞬间折叠并清空。
+    const cfgHost = wisp.maybeById('insp-play-configs-list');
+    if (
+      !state.selectedId ||
+      (cfgHost &&
+        Array.isArray(cfgHost.children) &&
+        cfgHost.children.length === 0 &&
+        state.entityConfig !== null &&
+        state.entityConfig.entityId === state.selectedId)
+    ) {
+      renderEntityConfig();
+    }
 
     // 「进入世界」与「退出世界」互斥：
     //   - 伙伴不在世界里且处于 active 状态时，「让它进入世界」可用、「让它退出世界」禁用；
@@ -3344,6 +3387,7 @@
   function resetEntityConfigView() {
     entityConfigSeq += 1;
     state.entityConfig = null;
+    openEntityConfigPlugins.clear();
     renderEntityConfig();
   }
 
@@ -3360,6 +3404,18 @@
   function renderEntityConfig() {
     const host = wisp.maybeById('insp-play-configs-list');
     if (!host) return;
+    if (typeof host.querySelectorAll === 'function') {
+      const prevSections = host.querySelectorAll('details[data-play-config-plugin]');
+      for (const sec of Array.from(prevSections)) {
+        const pid = sec.getAttribute ? sec.getAttribute('data-play-config-plugin') : null;
+        if (!pid) continue;
+        const isOpen =
+          sec.open === true ||
+          (typeof sec.hasAttribute === 'function' && sec.hasAttribute('open'));
+        if (isOpen) openEntityConfigPlugins.add(pid);
+        else openEntityConfigPlugins.delete(pid);
+      }
+    }
     clear(host);
 
     const hint = wisp.maybeById('insp-play-configs-hint');
@@ -3403,6 +3459,21 @@
   function buildEntityConfigSection(entry) {
     const details = el('details', 'memory-section insp-play-plugin');
     attrs(details, { 'data-play-config-plugin': entry.pluginId });
+    if (openEntityConfigPlugins.has(entry.pluginId)) {
+      details.open = true;
+      if (typeof details.setAttribute === 'function') {
+        details.setAttribute('open', '');
+      }
+    }
+    if (typeof details.addEventListener === 'function') {
+      details.addEventListener('toggle', function () {
+        const isOpen =
+          details.open === true ||
+          (typeof details.hasAttribute === 'function' && details.hasAttribute('open'));
+        if (isOpen) openEntityConfigPlugins.add(entry.pluginId);
+        else openEntityConfigPlugins.delete(entry.pluginId);
+      });
+    }
 
     const summary = el('summary');
     summary.appendChild(el('span', null, String(entry.displayName || entry.pluginId)));
@@ -3777,6 +3848,7 @@
     wisp.store.set('selectedGroupId', null);
     syncModeChrome();
     state.autonomy = null;
+    state.autonomyNextWakeup = null;
     state.selectedId = entityId;
     wisp.store.set('selectedEntityId', entityId);
 
@@ -5568,6 +5640,8 @@
     for (const autoId of [
       'ed-autonomy-enabled',
       'ed-autonomy-interval',
+      'ed-autonomy-self-min',
+      'ed-autonomy-self-max',
       'ed-autonomy-group',
       'ed-autonomy-dm',
       'ed-autonomy-play',

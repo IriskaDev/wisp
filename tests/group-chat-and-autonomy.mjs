@@ -21,7 +21,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Kernel } from '../dist/kernel/kernel.js';
-import { isInQuietHours } from '../dist/builtin-plugins/companion-autonomy/index.js';
+import {
+  SCHEDULE_NEXT_THOUGHT_TOOL,
+  SELF_SCHEDULE_HINT_CONTEXT_NAME,
+  isInQuietHours,
+} from '../dist/builtin-plugins/companion-autonomy/index.js';
+import { SelfScheduleStore } from '../dist/autonomy/self-schedule-store.js';
 import { extractMentionedMemberIds } from '../dist/builtin-plugins/group-chat/index.js';
 import { IPC, IPC_CHANNELS } from '../dist/desktop/dto.js';
 import {
@@ -257,8 +262,10 @@ await test('2. 群聊 CRUD、持久化重启、串行互怼与轮次上限、工
       '纯桌面群聊应标明未进入游戏世界情景',
     );
     assert.ok(
-      unlimitedPrompts.includes('完全不必每条消息都回复') && unlimitedPrompts.includes('不用每句都 @'),
-      '群聊应提示不必每条回复且无需每句 @',
+      unlimitedPrompts.includes('伙伴之间连聊时') &&
+        unlimitedPrompts.includes('用户主动在群里发新话或明确 @ 你') &&
+        unlimitedPrompts.includes('不用每句都 @'),
+      '群聊应区分伙伴连聊可沉默与用户发新话/@时自然回应且无需每句 @',
     );
     assert.ok(
       unlimitedPrompts.includes('已经连聊了'),
@@ -551,6 +558,159 @@ await test('4. 桌面端 IPC / Preload / Projection 契约一致性检查', asyn
     }).config.intervalMinutes,
     15,
   );
+  const projectedWithBounds = projectCompanionAutonomy({
+    entityId: '11111111-1111-4111-8111-111111111111',
+    config: {
+      schemaVersion: 1,
+      enabled: true,
+      intervalMinutes: 15,
+      selfScheduleMinMinutes: 5,
+      selfScheduleMaxMinutes: 360,
+      allowGroupChat: true,
+      allowDirectMessage: true,
+      allowJoinGame: true,
+      quietHoursStart: null,
+      quietHoursEnd: null,
+      updatedAtMs: 456,
+    },
+    nextSelfWakeup: {
+      scope: 'desktop',
+      fireAtMs: 999999,
+      prompt: '想起一会儿去问问进展',
+    },
+  });
+  assert.equal(projectedWithBounds.config.selfScheduleMinMinutes, 5);
+  assert.equal(projectedWithBounds.config.selfScheduleMaxMinutes, 360);
+  assert.equal(projectedWithBounds.nextSelfWakeup?.prompt, '想起一会儿去问问进展');
+});
+
+await test('5. 自定下次思考闹钟 SelfScheduleStore + schedule_next_thought 统一工具与可见性/保留/钳位/兜底', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wisp-self-sched-'));
+  let kernel = new Kernel({
+    dataDir: dir,
+    stubMode: 'respond',
+    testMode: true,
+    limitsOverride: {
+      global: { maxConcurrent: 4, requestsPerMinute: 120, requestsPerHour: 1000 },
+      entityDefaults: { maxConcurrent: 1, requestsPerMinute: 60, requestsPerHour: 500 },
+    },
+  });
+  try {
+    // 5a) SelfScheduleStore 持久化与竞态安全消费
+    let fakeNow = Date.UTC(2026, 11, 24, 23, 0, 0);
+    const storeA = new SelfScheduleStore({ dataDir: dir, now: () => fakeNow });
+    const eid = '11111111-1111-4111-8111-111111111111';
+    const saved = await storeA.set(eid, {
+      scope: 'desktop',
+      prompt: '明早起来问问昨晚睡得怎么样',
+      delayMs: 30 * 60_000,
+    });
+    const storeB = new SelfScheduleStore({ dataDir: dir, now: () => fakeNow });
+    await storeB.preload(eid);
+    const reloaded = storeB.getCached(eid, 'desktop');
+    assert.equal(reloaded?.id, saved.id);
+    assert.equal(reloaded?.prompt, '明早起来问问昨晚睡得怎么样');
+    assert.equal(await storeB.clearIfIdMatches(eid, 'desktop', 'wrong-id'), false);
+    assert.equal(storeB.getCached(eid, 'desktop')?.id, saved.id);
+    assert.equal(await storeB.clearIfIdMatches(eid, 'desktop', saved.id), true);
+    assert.equal(storeB.getCached(eid, 'desktop'), null);
+
+    // 5b) 内核集成：工具显隐、范围钳位、新消息不取消闹钟、自定上下文提示、cancel 清除
+    await kernel.start();
+    const control = kernel.control;
+    const ent = await kernel.createEntity({ displayName: '自定闹钟验证', persona: PERSONA_A });
+    const rt = kernel.entityManager().require(ent.id);
+    const scope = kernel.cordisHost.entities.get(ent.id);
+
+    const canSeeTool = async (loopKind = 'main') => {
+      const visible = await kernel.tools.listVisible({
+        scope,
+        loopId: loopKind,
+        loopKind,
+        trigger: {
+          eventId: 'vis-check',
+          sourceKind: 'ui-user',
+          content: 'hi',
+          createdAtMs: Date.now(),
+          allowSilence: false,
+          meta: {},
+        },
+      });
+      return visible.some((t) => t.name === SCHEDULE_NEXT_THOUGHT_TOOL);
+    };
+
+    // 自主总开关关闭且不在游戏内 -> 不可见
+    assert.equal(await canSeeTool('main'), false, '纯聊天且自主开关关闭时不应露出 schedule_next_thought');
+
+    // 开启自主总开关并设置范围 5–60 分钟 -> 可见（reflection 仍不可见）
+    const cfgRes = await control.dispatch('autonomy.set', {
+      entityId: ent.id,
+      enabled: true,
+      intervalMinutes: 10,
+      selfScheduleMinMinutes: 5,
+      selfScheduleMaxMinutes: 60,
+    });
+    assert.equal(cfgRes.config.selfScheduleMinMinutes, 5);
+    assert.equal(cfgRes.config.selfScheduleMaxMinutes, 60);
+    assert.equal(await canSeeTool('main'), true);
+    assert.equal(await canSeeTool('reflection'), false);
+
+    // 通过真实工具调用设置 180 分钟 -> 自动钳位到 60 分钟，并返回 nextSelfWakeup
+    kernel.primaryStub.setScript([
+      {
+        text: '',
+        toolCalls: [
+          {
+            callId: 'sched-set-1',
+            name: SCHEDULE_NEXT_THOUGHT_TOOL,
+            arguments: { delayMinutes: 180, prompt: '过一阵再看看用户忙完没' },
+          },
+        ],
+        stopReason: 'tool_use',
+      },
+      { text: '', toolCalls: [{ callId: 'sched-ui-1', name: 'ui_say', arguments: { text: '好，我定好闹钟啦' } }], stopReason: 'tool_use' },
+    ]);
+    await scope.enqueueTrigger({ sourceKind: 'ui-user', content: '一会儿记得找我', allowSilence: false });
+    const afterSet = await control.dispatch('autonomy.get', { entityId: ent.id });
+    assert.ok(afterSet.nextSelfWakeup !== null, '应写入 nextSelfWakeup');
+    assert.equal(afterSet.nextSelfWakeup.scope, 'desktop');
+    assert.equal(afterSet.nextSelfWakeup.prompt, '过一阵再看看用户忙完没');
+    const savedDelayMin = Math.round((kernel.selfScheduleStore.getCached(ent.id, 'desktop')?.delayMs ?? 0) / 60_000);
+    assert.equal(savedDelayMin, 60, '超上限 180 分钟应被钳位到 60 分钟');
+
+    // 中间新消息到来：闹钟不被取消，且上下文注入 [自定下次思考闹钟]
+    kernel.primaryStub.setScript([
+      { text: '', toolCalls: [{ callId: 'sched-ui-2', name: 'ui_say', arguments: { text: '收到啦' } }], stopReason: 'tool_use' },
+    ]);
+    const beforeFollowup = kernel.primaryStub.requests.length;
+    await scope.enqueueTrigger({ sourceKind: 'ui-user', content: '顺便说一句', allowSilence: false });
+    const followupPrompt = (kernel.primaryStub.requests[beforeFollowup]?.messages ?? [])
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n');
+    assert.ok(
+      followupPrompt.includes('[自定下次思考闹钟]') && followupPrompt.includes('过一阵再看看用户忙完没'),
+      `新消息回合应保留并提示自定思考闹钟: ${followupPrompt.slice(0, 500)}`,
+    );
+    assert.equal(SELF_SCHEDULE_HINT_CONTEXT_NAME, 'self-schedule-hint');
+    assert.ok(kernel.selfScheduleStore.getCached(ent.id, 'desktop') !== null, '新消息不得取消已有闹钟');
+
+    // 主动取消闹钟
+    kernel.primaryStub.setScript([
+      {
+        text: '',
+        toolCalls: [{ callId: 'sched-cancel-1', name: SCHEDULE_NEXT_THOUGHT_TOOL, arguments: { op: 'cancel' } }],
+        stopReason: 'tool_use',
+      },
+      { text: '', toolCalls: [{ callId: 'sched-ui-3', name: 'ui_say', arguments: { text: '取消啦' } }], stopReason: 'tool_use' },
+    ]);
+    await scope.enqueueTrigger({ sourceKind: 'ui-user', content: '闹钟先取消吧', allowSilence: false });
+    assert.equal(kernel.selfScheduleStore.getCached(ent.id, 'desktop'), null, 'cancel 应清空闹钟');
+
+    await kernel.stop();
+  } finally {
+    await kernel.stop().catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 console.log(`\n结果：${passed} 通过，${failed} 失败`);

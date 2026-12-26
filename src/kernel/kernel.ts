@@ -99,6 +99,8 @@ import silencePlugin from '../builtin-plugins/silence/index.js';
 import uiChannelPlugin from '../builtin-plugins/ui-channel/index.js';
 import peerChatPlugin from '../builtin-plugins/peer-chat/index.js';
 import groupChatPlugin, { type GroupChatService } from '../builtin-plugins/group-chat/index.js';
+import { AcpManager } from '../acp/manager.js';
+import { SelfScheduleStore } from '../autonomy/self-schedule-store.js';
 import companionAutonomyPlugin from '../builtin-plugins/companion-autonomy/index.js';
 import computePlugin from '../builtin-plugins/compute/index.js';
 import reflectionPlugin from '../builtin-plugins/reflection/index.js';
@@ -252,7 +254,37 @@ export class Kernel {
   #pluginSecretRefsProvider: (() => Iterable<string>) | null = null;
   #isEntityInPlayFn: (entityId: string) => boolean = () => false;
   #getEntityWorldLabelFn: (entityId: string) => string | null = () => null;
+  #getActivePlayWorldFn: (entityId: string) => {
+    readonly pluginId: string;
+    readonly worldKey: string;
+    readonly worldLabel?: string;
+  } | null = () => null;
+  #notifyPlaySelfScheduleFn: (entityId: string) => void = () => {};
+  #selfScheduleStore: SelfScheduleStore | null = null;
+  #acpManager: AcpManager | null = null;
   #groupChatService: GroupChatService | null = null;
+
+  /** 获取内核级通用外部 CLI / ACP 代理管理器（`ctx.acp`）。 */
+  get acp(): AcpManager {
+    if (this.#acpManager === null) {
+      this.#acpManager = new AcpManager({
+        dataDir: this.#dataDir,
+        isGateRunning: () => this.#gate.running,
+      });
+    }
+    return this.#acpManager;
+  }
+
+  /** 获取内核级共享自定下次思考闹钟存储。 */
+  get selfScheduleStore(): SelfScheduleStore {
+    if (this.#selfScheduleStore === null) {
+      this.#selfScheduleStore = new SelfScheduleStore({
+        dataDir: this.#dataDir,
+        now: () => this.#clock.wallNow(),
+      });
+    }
+    return this.#selfScheduleStore;
+  }
 
   /** 注册当前实体是否正在游戏会话内的同步查询器（由装配层接入 PlayBroker）。 */
   setPlaySessionChecker(checker: (entityId: string) => boolean): void {
@@ -262,6 +294,22 @@ export class Kernel {
   /** 注册当前实体所在游戏世界展示名的同步查询器（由装配层接入 PlayBroker）。 */
   setPlayWorldLabelResolver(resolver: (entityId: string) => string | null): void {
     this.#getEntityWorldLabelFn = resolver;
+  }
+
+  /** 注册当前实体所在活跃世界标识查询器（用于隔离 play 自定闹钟）。 */
+  setPlayActiveWorldResolver(
+    resolver: (entityId: string) => {
+      readonly pluginId: string;
+      readonly worldKey: string;
+      readonly worldLabel?: string;
+    } | null,
+  ): void {
+    this.#getActivePlayWorldFn = resolver;
+  }
+
+  /** 注册 play 自定闹钟变更通知回调（用于即时重排在场自主调度器）。 */
+  setPlaySelfScheduleNotifier(notifier: (entityId: string) => void): void {
+    this.#notifyPlaySelfScheduleFn = notifier;
   }
   #pluginSecretAuthorize: ((namespace: string, ref: string) => boolean) | null = null;
   /** 密钥/配置权限适配器（与 ProviderService 共用同一份实现）。 */
@@ -293,6 +341,7 @@ export class Kernel {
     this.#gate.onPhaseChange((phase, faultReason) => {
       this.#phase = phase as KernelPhase;
       if (phase === 'faulted' && this.#cordisHost !== null) {
+        this.#acpManager?.haltAll(faultReason ?? 'kernel-faulted');
         void this.#cordisHost.dispatchHalt(faultReason ?? 'kernel-faulted');
       }
     });
@@ -831,6 +880,7 @@ export class Kernel {
           gate: this.#gate,
         },
         secrets: pluginSecrets,
+        acp: this.acp,
         protocolRegistry,
         providerRegistry: pluginProviders,
         resolveLlmRoute: (providerId) => {
@@ -891,7 +941,11 @@ export class Kernel {
       });
       cordisHost.rootCtx.plugin(companionAutonomyPlugin, {
         dataDir: this.#dataDir,
+        selfScheduleStore: this.selfScheduleStore,
+        now: () => this.#clock.wallNow(),
         isEntityInPlay: (entityId: string) => this.#isEntityInPlayFn(entityId),
+        getActivePlayWorld: (entityId: string) => this.#getActivePlayWorldFn(entityId),
+        onPlaySelfScheduleUpdated: (entityId: string) => this.#notifyPlaySelfScheduleFn(entityId),
         isEntityActive: (entityId: string) => this.#state.entities[entityId]?.status === 'active',
         isMainLoopBusy: (entityId: string) => this.#loopRunner?.isLoopBusy(entityId, 'main') ?? false,
         getGroupChatService: () => this.#groupChatService,
@@ -2284,6 +2338,7 @@ export class Kernel {
         await earlyHaltDispatch;
       }
       if (this.#cordisHost !== null) {
+        this.#acpManager?.haltAll(reason ?? 'kernel-halt');
         await this.#cordisHost.dispatchHalt(reason);
       }
 
@@ -2500,6 +2555,7 @@ export class Kernel {
 
     // 在撤销句柄和关闭 memoryStore 之前，有序释放 CordisHost（插件 fiber / 实体作用域 / 循环）。
     await attempt(async () => {
+      this.#acpManager?.dispose();
       await this.#cordisHost?.dispose();
       this.#cordisHost = null;
       this.#tools = null;

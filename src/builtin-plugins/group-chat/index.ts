@@ -611,7 +611,7 @@ export function apply(ctx: Context, config?: GroupChatPluginConfig): void {
       const refYear = new Date(nowFn()).getFullYear();
       const selfInPlay = isEntityInPlay(scope.entityId);
       const situationLine = selfInPlay
-        ? '当前情景：这是桌面文字群聊（你此刻同时挂在游戏世界里，但这里是桌面文字公屏，不是游戏内对话）。'
+        ? '当前情景：这是桌面文字群聊（你此刻同时挂在游戏世界里，但这里是桌面文字公屏，用户发来的是桌面群消息，**不代表用户已进入游戏**；除非用户自己明确说上线了，否则别把用户当成正在游戏里跟你面对面）。如果你决定退出当前游戏下线（或响应用户让你先下线歇歇），请调用 play_leave_world 真正断开游戏连接，不要只嘴上答应；若需同时在群里回复，可先调 play_leave_world 再调 group_say（或在 group_say 中设 continueTurn: true）。'
         : '当前情景：这是桌面文字群聊，你此刻并未进入任何游戏世界（没有实体动作，也不是在游戏里和大家面对面）。可以聊日常、吐槽、聊游戏回忆或约好一起去玩，但不要把未进游戏的事演成此刻正在现场动手操作。';
       const memberLines = room.memberIds.map((id) => {
         const display = getDisplayName(id);
@@ -637,7 +637,7 @@ export function apply(ctx: Context, config?: GroupChatPluginConfig): void {
         '群成员：',
         ...memberLines,
         `互动礼仪：这是多人桌面文字群聊，请用 ${GROUP_SAY_TOOL_NAME} 发言（不要调 ui_say 或 message_peer）；普通输出仅作内部思考。`,
-        '聊天节奏：像真人在群里聊天一样，完全不必每条消息都回复；对方只是附和、道谢、收尾或话题已经聊透时，直接调用 stay_silent 不用回应即可（就算对方顺口 @ 了你，觉得没必要接也可以不回）。只在真要特意唤人时才用 @伙伴名，正在聊着天不用每句都 @。',
+        '聊天节奏：像真人在群里聊天一样，伙伴之间连聊时如果只是附和、道谢、收尾或话题已经聊透，直接调用 stay_silent 不用回应即可（伙伴顺口 @ 你也可以视情况不回）；但如果是用户主动在群里发新话或明确 @ 你，自然简短应一声就好，不必硬忍着沉默。只在真要特意唤人时才用 @伙伴名，正在聊着天不用每句都 @。',
         turnHint,
       ];
 

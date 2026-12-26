@@ -34,6 +34,12 @@ export const IPC = {
   providerAuthLogin: 'wisp:provider:auth-login',
   providerAuthCancel: 'wisp:provider:auth-cancel',
   providerAuthLogout: 'wisp:provider:auth-logout',
+  // ---- 外部 CLI / ACP 代理（挂在 providers 命名空间下，维持顶层 7 键不变量）----
+  acpList: 'wisp:provider:acp-list',
+  acpDetect: 'wisp:provider:acp-detect',
+  acpProbe: 'wisp:provider:acp-probe',
+  acpSave: 'wisp:provider:acp-save',
+  acpRemove: 'wisp:provider:acp-remove',
   entityList: 'wisp:entity:list',
   entityCreate: 'wisp:entity:create',
   entityInspect: 'wisp:entity:inspect',
@@ -171,6 +177,11 @@ export const IPC_CHANNELS: readonly IpcChannel[] = Object.freeze([
   IPC.providerAuthLogin,
   IPC.providerAuthCancel,
   IPC.providerAuthLogout,
+  IPC.acpList,
+  IPC.acpDetect,
+  IPC.acpProbe,
+  IPC.acpSave,
+  IPC.acpRemove,
   IPC.entityList,
   IPC.entityCreate,
   IPC.entityInspect,
@@ -462,6 +473,76 @@ export interface ProviderAuthCancelView {
 export interface ProviderAuthLogoutView {
   readonly providerId: string;
   readonly loggedOut: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 外部 CLI / ACP 代理（可选）
+// ---------------------------------------------------------------------------
+
+export interface AcpModelOptionView {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface AcpConfigChoiceView {
+  readonly value: string;
+  readonly name: string;
+  readonly description?: string;
+}
+
+export interface AcpProbeCapabilitiesView {
+  readonly agentName: string | null;
+  readonly agentVersion: string | null;
+  readonly supportsHttpMcp: boolean;
+  readonly supportsImagePrompt: boolean;
+  readonly supportsSystemPromptAppend: boolean;
+  readonly availableModels: readonly AcpModelOptionView[];
+  readonly thoughtLevelOptions: readonly AcpConfigChoiceView[];
+  readonly probedAtMs: number;
+}
+
+export interface AcpProfileView {
+  readonly id: string;
+  readonly presetId: 'agy' | 'claude' | 'codex' | 'gemini' | 'opencode' | 'custom';
+  readonly displayName: string;
+  readonly description: string;
+  readonly configured: boolean;
+  readonly enabled: boolean;
+  readonly detected: boolean;
+  readonly launchMode: 'native' | 'npx-adapter' | 'custom';
+  readonly detectionNote: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly model: string | null;
+  readonly thoughtLevel: string | null;
+  readonly timeoutMs: number;
+  readonly lastProbe: AcpProbeCapabilitiesView | null;
+  readonly updatedAt: string | null;
+}
+
+export interface AcpListView {
+  readonly profiles: readonly AcpProfileView[];
+}
+
+export interface AcpSaveInput {
+  readonly id: string;
+  readonly presetId?: 'agy' | 'claude' | 'codex' | 'gemini' | 'opencode' | 'custom';
+  readonly displayName: string;
+  readonly enabled: boolean;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly model?: string | null;
+  readonly thoughtLevel?: string | null;
+  readonly timeoutMs?: number;
+}
+
+export interface AcpProbeResultView {
+  readonly profile: AcpProfileView;
+}
+
+export interface AcpRemoveResultView {
+  readonly removed: boolean;
+  readonly id: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -840,6 +921,11 @@ export interface WispBridge {
      * 先按离线目录给出预估。
      */
     resolveModelContext(input: ResolveModelContextInput): Promise<UiResult<ResolveContextView>>;
+    acpList(): Promise<UiResult<AcpListView>>;
+    acpDetect(): Promise<UiResult<AcpListView>>;
+    acpProbe(id: string): Promise<UiResult<AcpProbeResultView>>;
+    acpSave(input: AcpSaveInput): Promise<UiResult<AcpProbeResultView>>;
+    acpRemove(id: string): Promise<UiResult<AcpRemoveResultView>>;
   };
   readonly entities: {
     list(): Promise<UiResult<EntityListView>>;
@@ -940,6 +1026,8 @@ export interface WispBridge {
       readonly entityId: string;
       readonly enabled?: boolean;
       readonly intervalMinutes?: number;
+      readonly selfScheduleMinMinutes?: number;
+      readonly selfScheduleMaxMinutes?: number;
       readonly allowGroupChat?: boolean;
       readonly allowDirectMessage?: boolean;
       readonly allowJoinGame?: boolean;
@@ -1200,6 +1288,7 @@ export interface PluginConfigSchemaView {
   readonly enum?: readonly PluginJsonValue[];
   readonly const?: PluginJsonValue;
   readonly writeOnly?: boolean;
+  readonly format?: 'acp-profile';
   readonly required?: readonly string[];
   readonly properties?: Readonly<Record<string, PluginConfigSchemaView>>;
   readonly additionalProperties?: boolean | PluginConfigSchemaView;
@@ -1807,6 +1896,8 @@ export interface CompanionAutonomyConfigView {
   readonly schemaVersion: 1;
   readonly enabled: boolean;
   readonly intervalMinutes: number;
+  readonly selfScheduleMinMinutes: number;
+  readonly selfScheduleMaxMinutes: number;
   readonly allowGroupChat: boolean;
   readonly allowDirectMessage: boolean;
   readonly allowJoinGame: boolean;
@@ -1815,7 +1906,14 @@ export interface CompanionAutonomyConfigView {
   readonly updatedAtMs: number;
 }
 
+export interface CompanionAutonomyNextWakeupView {
+  readonly scope: 'desktop' | 'play';
+  readonly fireAtMs: number;
+  readonly prompt: string;
+}
+
 export interface CompanionAutonomyView {
   readonly entityId: string;
   readonly config: CompanionAutonomyConfigView;
+  readonly nextSelfWakeup?: CompanionAutonomyNextWakeupView | null;
 }

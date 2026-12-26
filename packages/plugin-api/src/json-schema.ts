@@ -65,7 +65,11 @@ const SUPPORTED_KEYWORDS = new Set([
   'description',
   'default',
   'writeOnly',
+  'format',
 ]);
+
+/** Supported `format` hints for string schema fields. */
+const SUPPORTED_SCHEMA_FORMATS = new Set(['acp-profile']);
 
 /** Supported JSON Schema type names. */
 const SUPPORTED_TYPES = new Set([
@@ -175,6 +179,14 @@ function validateSchemaShape(node: Json, path: string, errors: SchemaDiagnostic[
   // writeOnly
   if ('writeOnly' in obj && typeof obj['writeOnly'] !== 'boolean') {
     errors.push({ path: `${path}/writeOnly`, message: 'writeOnly 必须是布尔值' });
+  }
+
+  // format
+  if ('format' in obj) {
+    const fmt = obj['format'];
+    if (typeof fmt !== 'string' || !SUPPORTED_SCHEMA_FORMATS.has(fmt)) {
+      errors.push({ path: `${path}/format`, message: `不支持的 format：${String(fmt)}` });
+    }
   }
 
   // Numeric constraints must be finite safe integers.

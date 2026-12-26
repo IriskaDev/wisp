@@ -50,6 +50,14 @@
     /** 登录轮询句柄：providerId -> { timer, seq, attempts } */
     /** @type {Map<string, any>} */
     authPolls: new Map(),
+    /** 外部 CLI / ACP 代理列表 */
+    /** @type {any[]} */
+    acpProfiles: [],
+    /** @type {Record<string, {text: string, kind: string}>} */
+    acpNotes: {},
+    /** 当前编辑中的 ACP 配置（null 表示新增自定义） */
+    /** @type {any|null} */
+    editingAcp: null,
   };
 
   // -------------------------------------------------------------------------
@@ -1061,10 +1069,414 @@
   }
 
   // -------------------------------------------------------------------------
+  // 外部 CLI / ACP 代理（可选）
+  // -------------------------------------------------------------------------
+
+  function hasAcpApi() {
+    return Boolean(wisp.api && wisp.api.providers && typeof wisp.api.providers.acpList === 'function');
+  }
+
+  function setAcpMessage(text, kind) {
+    const node = wisp.maybeById('acp-message');
+    if (!node) return;
+    node.textContent = text || '';
+    node.className = 'message' + (kind ? ' ' + kind : '');
+  }
+
+  function setAcpStatus(text, kind) {
+    const node = wisp.maybeById('acp-status');
+    if (!node) return;
+    node.textContent = text || '';
+    node.className = 'hint' + (kind ? ' ' + kind : '');
+  }
+
+  function setAcpCardNote(id, text, kind) {
+    state.acpNotes[id] = { text: text || '', kind: kind || '' };
+  }
+
+  function renderAcpGrid() {
+    const list = wisp.maybeById('acp-list');
+    if (!list) return;
+    clear(list);
+    if (!hasAcpApi()) return;
+
+    if (state.acpProfiles.length === 0) {
+      const li = el('li', 'list-empty');
+      li.appendChild(el('p', 'empty-hint', '未检测到本机外部 CLI；可点「重新检测本机 CLI」或「新增自定义 CLI」。'));
+      list.appendChild(li);
+      return;
+    }
+
+    for (const profile of state.acpProfiles) {
+      list.appendChild(renderAcpCard(profile));
+    }
+  }
+
+  function renderAcpCard(profile) {
+    const li = el('li', 'provider-card is-acp');
+    attrs(li, { 'data-acp-id': String(profile.id || '') });
+
+    const head = el('div', 'provider-head');
+    head.appendChild(el('span', 'provider-name', String(profile.displayName || profile.id)));
+    if (profile.detected) {
+      const badge = el(
+        'span',
+        'provider-badge is-ok',
+        profile.launchMode === 'npx-adapter' ? '本机已检测 · 需桥接' : '本机已检测',
+      );
+      head.appendChild(badge);
+    } else {
+      head.appendChild(el('span', 'provider-badge is-warn', '未安装'));
+    }
+    head.appendChild(
+      el(
+        'span',
+        'provider-proto',
+        profile.enabled ? '已启用' : '未启用',
+      ),
+    );
+    li.appendChild(head);
+
+    if (profile.description) {
+      li.appendChild(el('div', 'provider-url', String(profile.description)));
+    }
+
+    const meta = el('div', 'provider-meta');
+    if (profile.detectionNote) meta.appendChild(el('span', null, String(profile.detectionNote)));
+    if (profile.model) meta.appendChild(el('span', null, '模型: ' + String(profile.model)));
+    if (profile.thoughtLevel) meta.appendChild(el('span', null, '思考: ' + String(profile.thoughtLevel)));
+    if (profile.lastProbe) {
+      const caps = [];
+      if (profile.lastProbe.supportsHttpMcp) caps.push('HTTP MCP');
+      if (profile.lastProbe.supportsImagePrompt) caps.push('图片输入');
+      const count = Array.isArray(profile.lastProbe.availableModels)
+        ? profile.lastProbe.availableModels.length
+        : 0;
+      if (count > 0) caps.push(count + ' 个模型');
+      if (caps.length > 0) meta.appendChild(el('span', null, '能力: ' + caps.join(' / ')));
+    }
+    li.appendChild(meta);
+
+    const actions = el('div', 'provider-actions');
+
+    const toggleBtn = el('button', profile.enabled ? 'btn' : 'btn primary', profile.enabled ? '停用' : '启用');
+    attrs(toggleBtn, { type: 'button' });
+    toggleBtn.disabled = !profile.enabled && !profile.detected && profile.presetId !== 'custom';
+    toggleBtn.addEventListener('click', function () {
+      toggleAcpProfile(profile, toggleBtn);
+    });
+    actions.appendChild(toggleBtn);
+
+    const probeBtn = el('button', 'btn', '探测模型');
+    attrs(probeBtn, { type: 'button' });
+    probeBtn.disabled = !profile.detected && profile.presetId !== 'custom';
+    probeBtn.addEventListener('click', function () {
+      probeAcpProfile(profile, probeBtn);
+    });
+    actions.appendChild(probeBtn);
+
+    const cfgBtn = el('button', 'btn', '配置');
+    attrs(cfgBtn, { type: 'button' });
+    cfgBtn.addEventListener('click', function () {
+      openAcpDrawer(profile);
+    });
+    actions.appendChild(cfgBtn);
+
+    if (profile.configured) {
+      const rmBtn = el('button', 'btn ghost', profile.presetId === 'custom' ? '删除' : '重置');
+      attrs(rmBtn, { type: 'button' });
+      rmBtn.addEventListener('click', function () {
+        removeAcpProfile(profile, rmBtn);
+      });
+      actions.appendChild(rmBtn);
+    }
+
+    li.appendChild(actions);
+
+    const note = state.acpNotes[profile.id];
+    li.appendChild(el('div', 'provider-note' + (note ? ' ' + note.kind : ''), note ? note.text : ''));
+    return li;
+  }
+
+  async function loadAcpProfiles() {
+    if (!hasAcpApi()) return;
+    try {
+      const data = wisp.unwrap(await wisp.api.providers.acpList());
+      state.acpProfiles = data && Array.isArray(data.profiles) ? data.profiles : [];
+      wisp.store.set('acpProfiles', state.acpProfiles);
+    } catch (err) {
+      setAcpMessage('加载外部 CLI 列表失败：' + wisp.formatError(err), 'is-error');
+    }
+    renderAcpGrid();
+  }
+
+  async function detectAcpProfiles(btn) {
+    if (!hasAcpApi() || typeof wisp.api.providers.acpDetect !== 'function') return;
+    if (btn) btn.disabled = true;
+    setAcpMessage('正在检测本机 CLI…', '');
+    try {
+      const data = wisp.unwrap(await wisp.api.providers.acpDetect());
+      state.acpProfiles = data && Array.isArray(data.profiles) ? data.profiles : [];
+      wisp.store.set('acpProfiles', state.acpProfiles);
+      const count = state.acpProfiles.filter(function (p) { return p.detected; }).length;
+      setAcpMessage('检测完成，共发现 ' + count + ' 个可用 CLI。', 'is-ok');
+    } catch (err) {
+      setAcpMessage('检测失败：' + wisp.formatError(err), 'is-error');
+    } finally {
+      if (btn) btn.disabled = false;
+      renderAcpGrid();
+    }
+  }
+
+  async function toggleAcpProfile(profile, btn) {
+    if (!hasAcpApi() || typeof wisp.api.providers.acpSave !== 'function') return;
+    btn.disabled = true;
+    const nextEnabled = !profile.enabled;
+    setAcpCardNote(profile.id, nextEnabled ? '正在启用…' : '正在停用…', '');
+    renderAcpGrid();
+    try {
+      const res = wisp.unwrap(
+        await wisp.api.providers.acpSave({
+          id: profile.id,
+          presetId: profile.presetId,
+          displayName: profile.displayName,
+          enabled: nextEnabled,
+          command: profile.command,
+          args: Array.isArray(profile.args) ? profile.args : [],
+          model: profile.model ?? null,
+          thoughtLevel: profile.thoughtLevel ?? null,
+          timeoutMs: profile.timeoutMs,
+        }),
+      );
+      setAcpCardNote(profile.id, nextEnabled ? '已启用' : '已停用', 'is-ok');
+      if (res && res.profile) {
+        await loadAcpProfiles();
+      }
+    } catch (err) {
+      setAcpCardNote(profile.id, '操作失败：' + wisp.formatError(err), 'is-error');
+      renderAcpGrid();
+    }
+  }
+
+  async function probeAcpProfile(profile, btn) {
+    if (!hasAcpApi() || typeof wisp.api.providers.acpProbe !== 'function') return;
+    btn.disabled = true;
+    setAcpCardNote(profile.id, '正在握手探测模型与能力…', '');
+    renderAcpGrid();
+    try {
+      const res = wisp.unwrap(await wisp.api.providers.acpProbe(profile.id));
+      const updated = res && res.profile ? res.profile : null;
+      const modelCount = updated && updated.lastProbe && Array.isArray(updated.lastProbe.availableModels)
+        ? updated.lastProbe.availableModels.length
+        : 0;
+      setAcpCardNote(profile.id, '探测完成（' + modelCount + ' 个模型）', 'is-ok');
+      await loadAcpProfiles();
+      if (state.editingAcp && updated && state.editingAcp.id === updated.id) {
+        populateAcpDrawerOptions(updated);
+      }
+    } catch (err) {
+      setAcpCardNote(profile.id, '探测失败：' + wisp.formatError(err), 'is-error');
+      renderAcpGrid();
+    }
+  }
+
+  async function removeAcpProfile(profile, btn) {
+    if (!hasAcpApi() || typeof wisp.api.providers.acpRemove !== 'function') return;
+    btn.disabled = true;
+    try {
+      wisp.unwrap(await wisp.api.providers.acpRemove(profile.id));
+      setAcpCardNote(profile.id, profile.presetId === 'custom' ? '已删除' : '已重置', 'is-ok');
+      await loadAcpProfiles();
+    } catch (err) {
+      setAcpCardNote(profile.id, '操作失败：' + wisp.formatError(err), 'is-error');
+      renderAcpGrid();
+    }
+  }
+
+  function populateAcpDrawerOptions(profile) {
+    const modelSel = wisp.maybeById('acp-model-select');
+    const thoughtSel = wisp.maybeById('acp-thought-select');
+    const probe = profile && profile.lastProbe ? profile.lastProbe : null;
+
+    if (modelSel) {
+      clear(modelSel);
+      const blank = el('option', null, '跟随 CLI 默认 / 手动输入');
+      attrs(blank, { value: '' });
+      modelSel.appendChild(blank);
+      const models = probe && Array.isArray(probe.availableModels) ? probe.availableModels : [];
+      for (const m of models) {
+        const opt = el('option', null, String(m.name || m.id) + ' (' + String(m.id) + ')');
+        attrs(opt, { value: String(m.id) });
+        modelSel.appendChild(opt);
+      }
+      modelSel.value = profile && profile.model ? String(profile.model) : '';
+    }
+
+    if (thoughtSel) {
+      clear(thoughtSel);
+      const blank = el('option', null, '跟随 CLI 默认');
+      attrs(blank, { value: '' });
+      thoughtSel.appendChild(blank);
+      const levels = probe && Array.isArray(probe.thoughtLevelOptions) ? probe.thoughtLevelOptions : [];
+      for (const lv of levels) {
+        const opt = el('option', null, String(lv.name || lv.value));
+        attrs(opt, { value: String(lv.value) });
+        thoughtSel.appendChild(opt);
+      }
+      thoughtSel.value = profile && profile.thoughtLevel ? String(profile.thoughtLevel) : '';
+    }
+  }
+
+  function openAcpDrawer(profile) {
+    state.editingAcp = profile || null;
+    const isNew = !profile;
+    const title = wisp.maybeById('acp-form-title');
+    if (title) title.textContent = isNew ? '新增自定义 CLI 代理' : '配置 · ' + String(profile.displayName || profile.id);
+
+    const idInput = wisp.maybeById('acp-id');
+    if (idInput) {
+      idInput.value = isNew ? '' : String(profile.id || '');
+      idInput.disabled = !isNew;
+    }
+    const nameInput = wisp.maybeById('acp-name');
+    if (nameInput) nameInput.value = isNew ? '' : String(profile.displayName || '');
+    const enabledInput = wisp.maybeById('acp-enabled');
+    if (enabledInput) enabledInput.checked = isNew ? false : profile.enabled === true;
+    const cmdInput = wisp.maybeById('acp-command');
+    if (cmdInput) cmdInput.value = isNew ? '' : String(profile.command || '');
+    const argsInput = wisp.maybeById('acp-args');
+    if (argsInput) argsInput.value = isNew ? '' : (Array.isArray(profile.args) ? profile.args.join(' ') : '');
+    const modelInput = wisp.maybeById('acp-model');
+    if (modelInput) modelInput.value = isNew || !profile.model ? '' : String(profile.model);
+    const timeoutInput = wisp.maybeById('acp-timeout');
+    if (timeoutInput) {
+      const sec = !isNew && typeof profile.timeoutMs === 'number' ? Math.round(profile.timeoutMs / 1000) : 300;
+      timeoutInput.value = String(sec);
+    }
+
+    populateAcpDrawerOptions(profile);
+    setAcpStatus('');
+
+    const mask = wisp.maybeById('acp-drawer-mask');
+    const drawer = wisp.maybeById('acp-drawer');
+    if (mask) mask.classList.add('is-in');
+    if (drawer) {
+      drawer.classList.add('is-in');
+      drawer.setAttribute('aria-hidden', 'false');
+    }
+  }
+
+  function closeAcpDrawer() {
+    state.editingAcp = null;
+    setAcpStatus('');
+    const mask = wisp.maybeById('acp-drawer-mask');
+    const drawer = wisp.maybeById('acp-drawer');
+    if (mask) mask.classList.remove('is-in');
+    if (drawer) {
+      drawer.classList.remove('is-in');
+      drawer.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  async function submitAcpForm(event) {
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    if (!hasAcpApi() || typeof wisp.api.providers.acpSave !== 'function') return;
+
+    const id = String((wisp.maybeById('acp-id') || {}).value || '').trim();
+    const displayName = String((wisp.maybeById('acp-name') || {}).value || '').trim();
+    const enabled = Boolean((wisp.maybeById('acp-enabled') || {}).checked);
+    const command = String((wisp.maybeById('acp-command') || {}).value || '').trim();
+    const rawArgs = String((wisp.maybeById('acp-args') || {}).value || '').trim();
+    const args = rawArgs === '' ? [] : rawArgs.split(/\s+/).filter(Boolean);
+    const modelText = String((wisp.maybeById('acp-model') || {}).value || '').trim();
+    const thoughtVal = String((wisp.maybeById('acp-thought-select') || {}).value || '').trim();
+    const timeoutSec = Number((wisp.maybeById('acp-timeout') || {}).value || 300);
+
+    const submit = wisp.maybeById('acp-submit');
+    if (submit) submit.disabled = true;
+    setAcpStatus('正在保存…', '');
+    try {
+      wisp.unwrap(
+        await wisp.api.providers.acpSave({
+          id,
+          presetId: state.editingAcp ? state.editingAcp.presetId : 'custom',
+          displayName: displayName || id,
+          enabled,
+          command,
+          args,
+          model: modelText === '' ? null : modelText,
+          thoughtLevel: thoughtVal === '' ? null : thoughtVal,
+          timeoutMs: Number.isFinite(timeoutSec) ? Math.round(timeoutSec * 1000) : 300_000,
+        }),
+      );
+      setAcpMessage('外部 CLI 配置已保存。', 'is-ok');
+      await loadAcpProfiles();
+      closeAcpDrawer();
+    } catch (err) {
+      setAcpStatus('保存失败：' + wisp.formatError(err), 'is-error');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // 事件
   // -------------------------------------------------------------------------
 
   function bindEvents() {
+    const acpDetectBtn = wisp.maybeById('acp-detect');
+    if (acpDetectBtn) {
+      acpDetectBtn.addEventListener('click', function () {
+        detectAcpProfiles(acpDetectBtn);
+      });
+    }
+    const acpNewBtn = wisp.maybeById('acp-new');
+    if (acpNewBtn) {
+      acpNewBtn.addEventListener('click', function () {
+        openAcpDrawer(null);
+      });
+    }
+    const acpForm = wisp.maybeById('acp-form');
+    if (acpForm) acpForm.addEventListener('submit', submitAcpForm);
+    const acpCancel = wisp.maybeById('acp-cancel');
+    if (acpCancel) acpCancel.addEventListener('click', closeAcpDrawer);
+    const acpMask = wisp.maybeById('acp-drawer-mask');
+    if (acpMask) acpMask.addEventListener('click', closeAcpDrawer);
+    const acpModelSel = wisp.maybeById('acp-model-select');
+    if (acpModelSel) {
+      acpModelSel.addEventListener('change', function () {
+        const modelInput = wisp.maybeById('acp-model');
+        if (modelInput && acpModelSel.value !== '') modelInput.value = acpModelSel.value;
+      });
+    }
+    const acpProbeBtn = wisp.maybeById('acp-probe-btn');
+    if (acpProbeBtn) {
+      acpProbeBtn.addEventListener('click', function () {
+        const id = String((wisp.maybeById('acp-id') || {}).value || '').trim();
+        if (!id) {
+          setAcpStatus('请先填写并保存配置 ID 后再探测。', 'is-error');
+          return;
+        }
+        setAcpStatus('正在探测模型与能力…', '');
+        acpProbeBtn.disabled = true;
+        wisp.api.providers
+          .acpProbe(id)
+          .then(function (res) {
+            const data = wisp.unwrap(res);
+            if (data && data.profile) {
+              populateAcpDrawerOptions(data.profile);
+              setAcpStatus('探测完成，已更新可选模型与思考强度。', 'is-ok');
+            }
+            return loadAcpProfiles();
+          })
+          .catch(function (err) {
+            setAcpStatus('探测失败：' + wisp.formatError(err), 'is-error');
+          })
+          .finally(function () {
+            acpProbeBtn.disabled = false;
+          });
+      });
+    }
     const refresh = wisp.maybeById('provider-refresh');
     if (refresh) {
       refresh.addEventListener('click', function () {
@@ -1150,11 +1562,13 @@
     mount() {
       bindEvents();
       renderGrid();
+      renderAcpGrid();
     },
     onEnter() {
       loadPresets();
       loadProtocols();
       loadProviders();
+      loadAcpProfiles();
     },
     onLeave() {
       stopAllAuthPolls();

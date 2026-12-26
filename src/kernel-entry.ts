@@ -20,6 +20,7 @@ import type { TurnCommittedRecord } from '@wisp/plugin-api';
 import { Kernel, WISP_KERNEL_VERSION } from './kernel/kernel.js';
 import { startControlServer } from './control/server.js';
 import { WispError, errorMessage } from './kernel/errors.js';
+import { registerAcpControl } from './acp/manager.js';
 import {
   PluginLoaderV2,
   PluginSecretOwnerRegistry,
@@ -222,6 +223,7 @@ async function main(): Promise<void> {
         dataDir: kernel.dataDir,
         worldNotesStore: worldNotes,
         restartHandoffStore: restartHandoff,
+        selfScheduleStore: kernel.selfScheduleStore,
         isShuttingDown: () => shuttingDown,
         entityDeleting: (entityId) => {
           const rt = kernel.entityManager().get(entityId);
@@ -276,12 +278,23 @@ async function main(): Promise<void> {
           kernel.setPlayWorldLabelResolver(
             (entityId) => broker.activeWorldOf(entityId)?.worldLabel ?? null,
           );
+          kernel.setPlayActiveWorldResolver((entityId) => {
+            const active = broker.activeWorldOf(entityId);
+            return active === null
+              ? null
+              : {
+                  pluginId: active.pluginId,
+                  worldKey: active.worldKey,
+                  worldLabel: active.worldLabel,
+                };
+          });
         },
         onGoalsReady: (goals) => {
           playGoals = goals;
         },
         onAutonomySchedulerReady: (scheduler) => {
           playAutonomyScheduler = scheduler;
+          kernel.setPlaySelfScheduleNotifier((entityId) => scheduler.onSelfScheduleUpdated(entityId));
         },
       });
 
@@ -366,6 +379,8 @@ async function main(): Promise<void> {
       pluginLoaderRef = pluginLoader;
 
       registerPluginControlV2(host.rootCtx, pluginLoader);
+      await kernel.acp.init();
+      registerAcpControl(host.rootCtx, kernel.acp);
 
       onShutdown = () => {
         shuttingDown = true;

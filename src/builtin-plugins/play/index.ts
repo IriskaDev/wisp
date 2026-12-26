@@ -40,6 +40,7 @@ import {
   type PlayWorldNoteUpsertInput,
 } from '@wisp/play-api';
 import { ActionLogStore } from '../../play/action-log-store.js';
+import type { SelfScheduleStore } from '../../autonomy/self-schedule-store.js';
 import {
   DEFAULT_PLAY_AUTONOMY_CONFIG,
   PlayAutonomyScheduler,
@@ -132,6 +133,8 @@ export interface PlayPluginConfig {
   readonly worldBoardStore?: WorldBoardStore | null;
   /** Optional `PlayRestartHandoffStore` for restoring unfinished goals & handoff snippets across restarts. */
   readonly restartHandoffStore?: PlayRestartHandoffStore | null;
+  /** Optional shared `SelfScheduleStore` for companion-authored next-thought wakeups. */
+  readonly selfScheduleStore?: SelfScheduleStore | null;
   /** Optional predicate indicating kernel shutdown is in progress (skips clearing handoff on forced leave). */
   readonly isShuttingDown?: () => boolean;
   /** Optional soft-stale threshold (ms) for `source: 'player'` goals (defaults to 15 minutes). */
@@ -708,6 +711,9 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
         };
       },
       isGoalStale: (goal, nowMs) => goals.isStale(goal, nowMs),
+      ...(config.selfScheduleStore != null
+        ? { selfScheduleStore: config.selfScheduleStore }
+        : {}),
     },
     config.autonomy,
   );
@@ -760,6 +766,9 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
             .preload(event.pluginId, event.worldKey)
             .catch(() => undefined);
         }
+        if (config.selfScheduleStore != null) {
+          await config.selfScheduleStore.preload(event.entityId).catch(() => undefined);
+        }
         await config.onSessionStart?.(event);
       } finally {
         const cur = brokerRef?.activeWorldOf(event.entityId) ?? null;
@@ -790,6 +799,7 @@ export function apply(ctx: Context, config: PlayPluginConfig = {}): void {
       activeHandoffByEntity.delete(event.entityId);
       if (config.isShuttingDown?.() !== true && event.trigger === 'leave') {
         restartHandoffStore?.clearWorld(event.entityId, event.pluginId, event.worldKey);
+        void config.selfScheduleStore?.clear(event.entityId, 'play');
       }
       autonomyScheduler.onSessionEnd(event.entityId, event.pluginId);
       config.onSessionEnd?.(event);

@@ -27,6 +27,13 @@ import {
   type PlayGoalState,
 } from '@wisp/play-api';
 import { isPlayGoalCompleted, isPlayGoalStale } from './goal-store.js';
+import {
+  DEFAULT_PLAY_SELF_SCHEDULE_MAX_SEC,
+  DEFAULT_PLAY_SELF_SCHEDULE_MIN_SEC,
+  PLAY_SELF_SCHEDULE_OVERDUE_GRACE_MS,
+  type SelfScheduleEntry,
+  type SelfScheduleStore,
+} from '../autonomy/self-schedule-store.js';
 
 export interface PlayAutonomyModelOverride {
   readonly providerId: string;
@@ -68,6 +75,10 @@ export interface PlayAutonomyConfig {
   readonly maxConsecutiveGoalBridges?: number;
   /** 前台一次性任务连续无状态/动作进展触发兜底巡检的卡滞阈值（ms，默认 `60_000`）。 */
   readonly foregroundStallTimeoutMs?: number;
+  /** 伙伴自定下次思考闹钟下限（秒，默认 `15`）。 */
+  readonly selfScheduleMinSeconds?: number;
+  /** 伙伴自定下次思考闹钟上限（秒，默认 `600`）。 */
+  readonly selfScheduleMaxSeconds?: number;
   /** 可选轻量化巡检模型覆盖（仅作用于本调度器授权的巡检回合）。 */
   readonly modelOverride?: PlayAutonomyModelOverride | null;
 }
@@ -90,6 +101,8 @@ export const DEFAULT_PLAY_AUTONOMY_CONFIG = Object.freeze({
   activeGoalBridgeDelayMs: 4_000,
   maxConsecutiveGoalBridges: 2,
   foregroundStallTimeoutMs: 60_000,
+  selfScheduleMinSeconds: DEFAULT_PLAY_SELF_SCHEDULE_MIN_SEC,
+  selfScheduleMaxSeconds: DEFAULT_PLAY_SELF_SCHEDULE_MAX_SEC,
   modelOverride: null as PlayAutonomyModelOverride | null,
 });
 
@@ -125,6 +138,8 @@ export interface PlayAutonomySchedulerDeps {
     readonly lastStateChangeAtMs: number | null;
   };
   readonly isGoalStale?: (goal: PlayGoalState, nowMs: number) => boolean;
+  /** 可选：共享「自定下次思考闹钟」存储。 */
+  readonly selfScheduleStore?: SelfScheduleStore;
 }
 
 interface SessionInfo {
@@ -188,7 +203,10 @@ function formatSummaryLine(entries: readonly PlayActionLogEntry[]): string {
 
 function hasAutonomousGameSpeech(record: TurnCommittedRecord): boolean {
   return record.outcome.externalSpeeches.some(
-    (s) => s.channel !== 'ui' && !s.channel.startsWith('peer:'),
+    (s) =>
+      s.channel !== 'ui' &&
+      !s.channel.startsWith('peer:') &&
+      !s.channel.startsWith('group:'),
   );
 }
 
@@ -210,6 +228,8 @@ export interface ResolvedPlayAutonomyConfig {
   readonly activeGoalBridgeDelayMs: number;
   readonly maxConsecutiveGoalBridges: number;
   readonly foregroundStallTimeoutMs: number;
+  readonly selfScheduleMinSeconds: number;
+  readonly selfScheduleMaxSeconds: number;
   readonly modelOverride: PlayAutonomyModelOverride | null;
 }
 
@@ -342,6 +362,16 @@ export class PlayAutonomyScheduler {
         DEFAULT_PLAY_AUTONOMY_CONFIG.foregroundStallTimeoutMs,
         1_000,
       ),
+      selfScheduleMinSeconds: positiveIntOr(
+        config.selfScheduleMinSeconds,
+        DEFAULT_PLAY_AUTONOMY_CONFIG.selfScheduleMinSeconds,
+        1,
+      ),
+      selfScheduleMaxSeconds: positiveIntOr(
+        config.selfScheduleMaxSeconds,
+        DEFAULT_PLAY_AUTONOMY_CONFIG.selfScheduleMaxSeconds,
+        DEFAULT_PLAY_AUTONOMY_CONFIG.selfScheduleMinSeconds,
+      ),
       modelOverride:
         config.modelOverride &&
         typeof config.modelOverride.providerId === 'string' &&
@@ -428,11 +458,44 @@ export class PlayAutonomyScheduler {
     return baseMs;
   }
 
+  #activeSelfSchedule(entityId: string, session: SessionInfo): SelfScheduleEntry | null {
+    const store = this.#deps.selfScheduleStore;
+    if (store === undefined) return null;
+    const entry = store.getCached(entityId, 'play');
+    if (entry === null) return null;
+    if (entry.pluginId !== undefined && entry.pluginId !== session.pluginId) return null;
+    if (entry.worldKey !== undefined && entry.worldKey !== session.worldKey) return null;
+    return entry;
+  }
+
+  /** 当伙伴新建、修改或取消 play 域自定下次思考闹钟时立即重排调度器。 */
+  onSelfScheduleUpdated(entityId: string): void {
+    const state = this.#states.get(entityId);
+    if (state === undefined || state.session === null) return;
+    if (!this.#isEligible(entityId, state)) return;
+    this.#armTimer(entityId, state);
+  }
+
   #armTimer(entityId: string, state: EntityAutonomyState, explicitDelayMs?: number): void {
     this.#clearEntityTimer(state);
     if (!this.#isEligible(entityId, state)) return;
     const nowMs = this.#now();
-    let delayMs = Math.max(1, explicitDelayMs ?? this.#nextIntervalMs(state, nowMs));
+    const selfEntry = state.session !== null ? this.#activeSelfSchedule(entityId, state.session) : null;
+    let delayMs: number;
+    if (selfEntry !== null) {
+      const selfDelayMs =
+        selfEntry.fireAtMs <= nowMs
+          ? Math.min(3_000, this.#config.activeIntervalMs)
+          : Math.max(1, selfEntry.fireAtMs - nowMs);
+      const fgRunning =
+        this.#deps.getForegroundTaskStatus?.(entityId, state.session!.pluginId, nowMs).running === true;
+      delayMs =
+        fgRunning && selfDelayMs > this.#config.foregroundStallTimeoutMs
+          ? this.#config.foregroundStallTimeoutMs
+          : selfDelayMs;
+    } else {
+      delayMs = Math.max(1, explicitDelayMs ?? this.#nextIntervalMs(state, nowMs));
+    }
     if (state.quotaWaitUntilMs !== null) {
       if (nowMs >= state.quotaWaitUntilMs) {
         state.quotaWaitUntilMs = null;
@@ -544,6 +607,18 @@ export class PlayAutonomyScheduler {
     }
     state.quotaWaitUntilMs = null;
 
+    const selfEntry = this.#activeSelfSchedule(entityId, session);
+    if (selfEntry !== null && nowMs < selfEntry.fireAtMs - 250 && foregroundStallWarning === null) {
+      // 提前醒来仅用于前台卡滞巡检；未卡滞且未到自定时间时静默续排，绝不打扰或误删闹钟
+      this.#armTimer(entityId, state);
+      return;
+    }
+    const firingSelfEntry =
+      selfEntry !== null && nowMs >= selfEntry.fireAtMs - 250 ? selfEntry : null;
+    if (firingSelfEntry !== null) {
+      void this.#deps.selfScheduleStore?.clearIfIdMatches(entityId, 'play', firingSelfEntry.id);
+    }
+
     const sinceActionSeq = state.lastReviewedActionSeq;
     const delta = this.#deps.getIncrementalActions(entityId, session.pluginId, sinceActionSeq);
     const helpGate = this.helpGateOf(entityId);
@@ -552,6 +627,12 @@ export class PlayAutonomyScheduler {
     const lines: string[] = [
       ...(foregroundStallWarning !== null ? [foregroundStallWarning] : []),
     ];
+    if (firingSelfEntry !== null) {
+      const overdueTag = nowMs - firingSelfEntry.fireAtMs > 15_000 ? '（重启后刚恢复）' : '';
+      lines.push(
+        `（到了你之前给自己定的时间${overdueTag}，脑海里浮现出自己留下的念头：「${firingSelfEntry.prompt}」）`,
+      );
+    }
 
     const describeActiveGoal = (goal: PlayGoalState): string => {
       const ownerNote = goal.source === 'player' ? '用户交代的事优先' : '自己定的阶段目标';
@@ -883,14 +964,18 @@ export class PlayAutonomyScheduler {
         }
         return;
       }
-      state.calmStreak = 0;
-      state.calmBackoffSteps = 0;
-      state.lastActivityMs = nowMs;
-      this.#invalidatePendingEventsForSession(entityId);
+      const isGroupChatTurn = record.trigger.meta['channel'] === 'group';
+      if (!isGroupChatTurn) {
+        state.calmStreak = 0;
+        state.calmBackoffSteps = 0;
+        state.lastActivityMs = nowMs;
+        this.#invalidatePendingEventsForSession(entityId);
+      }
       const isCompanionPublicChat =
         record.trigger.sourceKind === 'external' &&
         record.trigger.meta['isCompanion'] === true;
       if (
+        !isGroupChatTurn &&
         state.session !== null &&
         record.trigger.sourceKind !== 'peer' &&
         record.trigger.sourceKind !== 'schedule' &&
@@ -933,6 +1018,9 @@ export class PlayAutonomyScheduler {
       return undefined;
     }
     if (state.session === null || this.#deps.getGoal === undefined) {
+      return undefined;
+    }
+    if (this.#activeSelfSchedule(entityId, state.session) !== null) {
       return undefined;
     }
     const activeGoal = this.#deps.getGoal(entityId, state.session.pluginId);
@@ -995,6 +1083,9 @@ export class PlayAutonomyScheduler {
       state.calmBackoffSteps = 0;
       if (state.quotaWaitUntilMs !== null && nowMs >= state.quotaWaitUntilMs) {
         state.quotaWaitUntilMs = null;
+      }
+      if (this.#activeSelfSchedule(entityId, state.session) !== null) {
+        return;
       }
       const targetDelayMs =
         state.quotaWaitUntilMs !== null
@@ -1097,6 +1188,19 @@ export class PlayAutonomyScheduler {
     state.foregroundLastActionSeq = this.#deps.latestActionSeq(input.entityId);
     state.foregroundLastProgressAtMs = null;
     state.foregroundActivityName = null;
+    const selfStore = this.#deps.selfScheduleStore;
+    if (selfStore !== undefined) {
+      const saved = selfStore.getCached(input.entityId, 'play');
+      if (saved !== null) {
+        const wrongWorld =
+          (saved.pluginId !== undefined && saved.pluginId !== input.pluginId) ||
+          (saved.worldKey !== undefined && saved.worldKey !== input.worldKey);
+        const expired = this.#now() - saved.fireAtMs > PLAY_SELF_SCHEDULE_OVERDUE_GRACE_MS;
+        if (wrongWorld || expired) {
+          void selfStore.clearIfIdMatches(input.entityId, 'play', saved.id);
+        }
+      }
+    }
     this.#armTimer(input.entityId, state);
   }
 
