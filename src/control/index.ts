@@ -81,7 +81,7 @@ export class ControlApi {
     });
 
     // 实时思绪流：内核内存枢纽主动推给订阅的连接（已脱敏、有界截断、50ms 合帧）
-    this.#kernel.liveTrace.subscribe((event) => {
+    this.#kernel.liveTrace?.subscribe?.((event) => {
       this.notify('trace.event', event);
     });
   }
