@@ -525,20 +525,16 @@ export class EntityManager {
         });
       }
 
+      const entitiesRoot = join(this.#deps.dataDir, 'entities');
       const dir = this.entityDir(entityId);
       const personaDir = join(dir, 'persona');
 
-      // 非 recursive mkdir：目录已存在即冲突（无论有无注册、是否完整、是否 deleting）
+      // 先确保父目录 entities 存在，再对实体目录执行真正的非 recursive 原子 mkdir：
+      // 目录已存在时由 OS 原生返回 EEXIST -> ENTITY_ID_CONFLICT（零时钟竞态）。
       try {
-        await mkdir(personaDir, { recursive: true, mode: 0o700 });
-        // 上面的 recursive 只是为了建父链；真正的目录独占判定放在下面
-        const existingEntries = await readdir(dir);
-        if (existingEntries.length > 0 && !(await this.#isFreshlyCreated(dir))) {
-          throw new WispError('ENTITY_ID_CONFLICT', `实体目录已存在：${dir}`, {
-            entityId,
-            path: dir,
-          });
-        }
+        await mkdir(entitiesRoot, { recursive: true, mode: 0o700 });
+        await mkdir(dir, { recursive: false, mode: 0o700 });
+        await mkdir(personaDir, { recursive: false, mode: 0o700 });
       } catch (err: unknown) {
         if (err instanceof WispError) throw err;
         const code = (err as { code?: unknown } | null)?.code;
@@ -632,15 +628,6 @@ export class EntityManager {
         throw err;
       }
     });
-  }
-
-  async #isFreshlyCreated(dir: string): Promise<boolean> {
-    try {
-      const s = await stat(dir);
-      return s.isDirectory() && Date.now() - s.mtimeMs < 50;
-    } catch {
-      return false;
-    }
   }
 
   // -------------------------------------------------------------------------
