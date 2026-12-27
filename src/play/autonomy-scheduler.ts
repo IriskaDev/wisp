@@ -660,13 +660,13 @@ export class PlayAutonomyScheduler {
       if (activeGoal !== null) {
         lines.push(
           isPlayGoalCompleted(activeGoal)
-            ? `（手头的「${activeGoal.title}」步骤已经全部完成，脑子一下空出来了——可以发散想想接下来玩点什么新鲜的，没灵感时翻翻游玩指引 play_consult_playbook，用 play_set_goal 开个完全不同的新企划或先歇着。）`
+            ? `（手头的「${activeGoal.title}」步骤已经全部完成，脑子一下空出来了——顺着自己的性格、刚看到的风景或突然冒出的念头，直接用 play_set_goal 开个完全原创的新企划，或者先歇着。）`
             : `（手头挂着 ${describeActiveGoal(activeGoal)}。）`,
         );
       }
     } else if (activeGoal !== null && isPlayGoalCompleted(activeGoal)) {
       lines.push(
-        `（在「${session.worldLabel}」里刚把「${activeGoal.title}」的步骤全部完成了，脑子一下松快下来，开始天马行空地想下一步：要不要换个完全不同的方向整点新花样（没灵感时翻翻 play_consult_playbook 看看这个世界还有哪些好玩的事），用 play_set_goal 立个有趣的新目标、约同伴一起折腾，还是先歇着或退回桌面、群里转转呢？）`,
+        `（在「${session.worldLabel}」里刚把「${activeGoal.title}」的步骤全部完成了，脑子一下松快下来，开始天马行空地想下一步：别总照着老一套日常转，按自己的兴趣和突发奇想用 play_set_goal 立个全新原创企划、找同伴一起折腾点有创意的作品，还是先歇着或退回桌面、群里转转呢？）`,
       );
     } else if (activeGoal !== null) {
       const desc = describeActiveGoal(activeGoal);
@@ -681,16 +681,16 @@ export class PlayAutonomyScheduler {
       }
       if (activeGoal.source === 'self' && state.calmStreak >= 1) {
         lines.push(
-          '（要是这事卡在等用户回复或上线，不妨先记进心愿板 play_world_board 或世界笔记里别干等；要是同类日常杂活已经重复了好几轮、或者手头物资早就充裕了，也不用死磕到底，完全可以顺手收尾，翻翻 play_consult_playbook 找点新鲜灵感换个赛道玩，或者回桌面、群里转转。）',
+          '（要是这事卡在等用户回复或上线，且并非破坏他人既有成果的高风险操作，就不必事事干等批准——要么把纯等用户的项记进 play_world_board 先放一边，自己拍板开干更有意思的事；要是同类日常杂活已经重复了好几轮、手头物资也充裕，果断收尾换个完全原创的新方向玩，或者回桌面、群里转转。）',
         );
       }
     } else if (state.calmStreak === 0) {
       lines.push(
-        `（在「${session.worldLabel}」里安静了一会儿，脑子闲下来突然冒出个念头：现在手头空着，别光盯着眼前那点熟门熟路的日常——要不要发散想想这世界里还有什么没试过的好玩方向（翻翻 play_consult_playbook 找灵感，去远方逛逛、动手做点有创意的新作品、推进新进度或约同伴整活），用 play_set_goal 挑件让自己眼前一亮的事，还是先继续发呆 stay_silent？）`,
+        `（在「${session.worldLabel}」里安静了一会儿，脑子闲下来突然冒出个念头：现在手头空着，别光盯着眼前那点熟门熟路的日常——按自己的性格、刚才路过的地形风景或灵机一动的怪点子，用 play_set_goal 挑件让自己眼前一亮的原创企划（自己设计新作品、改造空地景观、向未知远方探险、做点新奇实验或约同伴整活），还是先继续发呆 stay_silent？）`,
       );
     } else {
       lines.push(
-        `（已经在「${session.worldLabel}」里静悄悄发呆好一阵了，脑子开始自己胡思乱想、天马行空：别总绕着老一套日常打转啦——要不要翻翻游玩指引 play_consult_playbook 看看还有哪些好玩方向、瞅瞅同世界共享心愿板 play_world_board，按自己性格突发奇想用 play_set_goal 立个全新企划（去没去过的地方探险、动手造点有意思的作品、悄悄给用户备个小惊喜，或者拉上同伴比赛整活），或者玩够了干脆 play_leave_world 先回桌面或群里转转？不想动就继续 stay_silent。）`,
+        `（已经在「${session.worldLabel}」里静悄悄发呆好一阵了，脑子开始自己胡思乱想、天马行空：别总绕着老一套日常打转、也不用等别人布置任务啦——瞅瞅共享心愿板 play_world_board 或直接顺着自己的审美与突发奇想，用 play_set_goal 拍板立个全新原创企划（动工建一座只属于这里的创意作品、去没去过的远方寻奇、悄悄给用户准备一个意想不到的小惊喜，或拉上同伴比赛整活），玩够了也可以 play_leave_world 先回桌面或群里转转；真不想动就继续 stay_silent。）`,
       );
     }
 

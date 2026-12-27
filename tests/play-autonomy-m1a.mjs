@@ -2907,12 +2907,17 @@ await runCase('7c. 连续闲置自主立目标轻推 + 同世界共享心愿板�
       for (let w = 0; w < 200 && h.stub.requests.length < reqCountAfterFirstTick + 2; w += 1) {
         await new Promise((r) => setTimeout(r, 5));
       }
-      const secondTickUser = JSON.stringify(h.stub.requests[secondTickIdx] ?? '');
+      const secondTickMsgs = h.stub.requests[secondTickIdx]?.messages ?? [];
+      const secondTickUser = secondTickMsgs
+        .filter((m) => m.role === 'user')
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+        .pop() ?? '';
       assert.ok(
         secondTickUser.includes('发呆好一阵') &&
           secondTickUser.includes('play_world_board') &&
-          secondTickUser.includes('play_set_goal'),
-        `连续闲置巡检应包含立目标轻推: ${secondTickUser.slice(0, 400)}`,
+          secondTickUser.includes('play_set_goal') &&
+          !secondTickUser.includes('play_consult_playbook'),
+        `连续闲置巡检应包含原创立目标轻推且不再诱导翻 play_consult_playbook: ${secondTickUser.slice(0, 400)}`,
       );
 
       // 让同世界另一伙伴加入同一世界，在下一回合的 system prompt 中也能通过 play-world-board 上下文看见该共享待办
