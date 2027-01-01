@@ -4436,7 +4436,7 @@ function registerIpc(): void {
       if (typeof t !== 'number' || !Number.isFinite(t)) {
         throw new Error('timeoutMs 必须是有限数值');
       }
-      params['timeoutMs'] = Math.max(30_000, Math.min(1_800_000, Math.round(t)));
+      params['timeoutMs'] = t <= 0 ? 0 : Math.max(30_000, Math.min(86_400_000, Math.round(t)));
     }
     return ok(projectAcpProbeResult(await rpc('acp.save', params)));
   });

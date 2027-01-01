@@ -36,7 +36,10 @@ export interface AcpProfileSummary {
   readonly detected: boolean;
   readonly model: string | null;
   readonly thoughtLevel: string | null;
+  /** Total wall-clock ceiling in ms (`0` = unlimited). */
   readonly timeoutMs: number;
+  /** Optional inactivity/idle timeout in ms refreshed on every stream/tool event. */
+  readonly idleTimeoutMs?: number;
 }
 
 /** Progress notification emitted during an external ACP task execution. */
@@ -53,7 +56,10 @@ export interface AcpTaskRequest {
   readonly systemPromptAppend?: string;
   readonly tools?: readonly AcpTaskTool[];
   readonly mcpServerName?: string;
-  readonly timeoutMs?: number;
+  /** Total wall-clock ceiling in ms (`0` or `null` = disable ceiling; `undefined` = inherit profile). */
+  readonly timeoutMs?: number | null;
+  /** Stream/tool inactivity timeout in ms (`0` or `null` = disable; defaults to `300_000`). */
+  readonly idleTimeoutMs?: number | null;
   readonly signal?: AbortSignal;
   readonly onProgress?: (event: AcpTaskProgressEvent) => void;
 }

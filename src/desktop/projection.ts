@@ -756,7 +756,7 @@ export function projectAcpProfile(value: unknown, where = 'acpProfile'): AcpProf
       raw['thoughtLevel'] === null || raw['thoughtLevel'] === undefined
         ? null
         : sanitizePluginText(asString(raw['thoughtLevel'], `${where}.thoughtLevel`, 64), 64),
-    timeoutMs: asInt(raw['timeoutMs'], `${where}.timeoutMs`, 30_000, 1_800_000),
+    timeoutMs: asInt(raw['timeoutMs'], `${where}.timeoutMs`, 0, 86_400_000),
     lastProbe: projectAcpProbeCapabilities(raw['lastProbe'], `${where}.lastProbe`),
     updatedAt:
       raw['updatedAt'] === null || raw['updatedAt'] === undefined

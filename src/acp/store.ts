@@ -11,7 +11,6 @@ import {
   ACP_PROFILE_ID_RE,
   DEFAULT_ACP_TIMEOUT_MS,
   MAX_ACP_TIMEOUT_MS,
-  MIN_ACP_TIMEOUT_MS,
   type AcpConfigOptionChoice,
   type AcpModelOption,
   type AcpPresetId,
@@ -34,10 +33,13 @@ interface AcpAgentsDocument {
 }
 
 export function normalizeAcpTimeoutMs(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
+  if (value === 0 || value === null) {
+    return 0;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return DEFAULT_ACP_TIMEOUT_MS;
   }
-  return Math.max(MIN_ACP_TIMEOUT_MS, Math.min(MAX_ACP_TIMEOUT_MS, Math.round(value)));
+  return Math.max(30_000, Math.min(MAX_ACP_TIMEOUT_MS, Math.round(value)));
 }
 
 export function validateAcpProfileId(id: string): string {

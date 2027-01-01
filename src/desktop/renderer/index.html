@@ -676,8 +676,8 @@
         <select id="acp-thought-select"></select>
       </div>
       <div class="field">
-        <label for="acp-timeout">单次任务超时（秒）</label>
-        <input id="acp-timeout" type="number" min="30" max="1800" value="300" />
+        <label for="acp-timeout">总时长上限（秒，0 = 不限，推荐 0；空闲无活动 5 分钟自动防卡死）</label>
+        <input id="acp-timeout" type="number" min="0" max="86400" value="0" />
       </div>
       <div class="drawer-actions">
         <button type="submit" class="btn primary" id="acp-submit">保存</button>

@@ -293,6 +293,7 @@ export async function startEphemeralMcpServer(
       });
     })();
   });
+  server.requestTimeout = 0;
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

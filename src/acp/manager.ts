@@ -362,7 +362,8 @@ export class AcpManager implements AcpService {
           : {}),
         ...(request.tools !== undefined ? { tools: request.tools } : {}),
         ...(request.mcpServerName !== undefined ? { mcpServerName: request.mcpServerName } : {}),
-        timeoutMs: request.timeoutMs ?? profile.timeoutMs,
+        timeoutMs: request.timeoutMs !== undefined ? request.timeoutMs : profile.timeoutMs,
+        ...(request.idleTimeoutMs !== undefined ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
         signal: localController.signal,
         tempRootDir: this.#tempRootDir,
         bridgeScriptPath: this.#bridgeScriptPath,
@@ -536,11 +537,13 @@ export function registerAcpControl(
         const timeoutMs =
           p['timeoutMs'] === undefined
             ? undefined
-            : typeof p['timeoutMs'] === 'number'
-              ? p['timeoutMs']
-              : (() => {
-                  throw new WispError('INVALID_PARAMS', 'acp.save 的 timeoutMs 必须是数字');
-                })();
+            : p['timeoutMs'] === null
+              ? 0
+              : typeof p['timeoutMs'] === 'number'
+                ? p['timeoutMs']
+                : (() => {
+                    throw new WispError('INVALID_PARAMS', 'acp.save 的 timeoutMs 必须是数字或 null');
+                  })();
 
         const profile = await manager.saveProfile({
           id: p['id'],

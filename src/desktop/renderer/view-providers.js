@@ -1145,6 +1145,11 @@
     if (profile.detectionNote) meta.appendChild(el('span', null, String(profile.detectionNote)));
     if (profile.model) meta.appendChild(el('span', null, '模型: ' + String(profile.model)));
     if (profile.thoughtLevel) meta.appendChild(el('span', null, '思考: ' + String(profile.thoughtLevel)));
+    if (profile.timeoutMs === 0) {
+      meta.appendChild(el('span', null, '总时长: 不限'));
+    } else if (typeof profile.timeoutMs === 'number' && profile.timeoutMs > 0) {
+      meta.appendChild(el('span', null, '上限: ' + String(Math.round(profile.timeoutMs / 1000)) + 's'));
+    }
     if (profile.lastProbe) {
       const caps = [];
       if (profile.lastProbe.supportsHttpMcp) caps.push('HTTP MCP');
@@ -1318,12 +1323,21 @@
       attrs(blank, { value: '' });
       thoughtSel.appendChild(blank);
       const levels = probe && Array.isArray(probe.thoughtLevelOptions) ? probe.thoughtLevelOptions : [];
+      const currentLevel = profile && profile.thoughtLevel ? String(profile.thoughtLevel) : '';
+      let hasCurrentLevel = false;
       for (const lv of levels) {
+        const val = String(lv.value);
+        if (val === currentLevel) hasCurrentLevel = true;
         const opt = el('option', null, String(lv.name || lv.value));
-        attrs(opt, { value: String(lv.value) });
+        attrs(opt, { value: val });
         thoughtSel.appendChild(opt);
       }
-      thoughtSel.value = profile && profile.thoughtLevel ? String(profile.thoughtLevel) : '';
+      if (currentLevel !== '' && !hasCurrentLevel) {
+        const fallbackOpt = el('option', null, currentLevel + '（当前配置）');
+        attrs(fallbackOpt, { value: currentLevel });
+        thoughtSel.appendChild(fallbackOpt);
+      }
+      thoughtSel.value = currentLevel;
     }
   }
 
@@ -1350,7 +1364,7 @@
     if (modelInput) modelInput.value = isNew || !profile.model ? '' : String(profile.model);
     const timeoutInput = wisp.maybeById('acp-timeout');
     if (timeoutInput) {
-      const sec = !isNew && typeof profile.timeoutMs === 'number' ? Math.round(profile.timeoutMs / 1000) : 300;
+      const sec = !isNew && typeof profile.timeoutMs === 'number' ? Math.round(profile.timeoutMs / 1000) : 0;
       timeoutInput.value = String(sec);
     }
 
@@ -1390,7 +1404,8 @@
     const args = rawArgs === '' ? [] : rawArgs.split(/\s+/).filter(Boolean);
     const modelText = String((wisp.maybeById('acp-model') || {}).value || '').trim();
     const thoughtVal = String((wisp.maybeById('acp-thought-select') || {}).value || '').trim();
-    const timeoutSec = Number((wisp.maybeById('acp-timeout') || {}).value || 300);
+    const rawTimeout = String((wisp.maybeById('acp-timeout') || {}).value ?? '').trim();
+    const timeoutSec = rawTimeout === '' ? 0 : Number(rawTimeout);
 
     const submit = wisp.maybeById('acp-submit');
     if (submit) submit.disabled = true;
@@ -1406,7 +1421,7 @@
           args,
           model: modelText === '' ? null : modelText,
           thoughtLevel: thoughtVal === '' ? null : thoughtVal,
-          timeoutMs: Number.isFinite(timeoutSec) ? Math.round(timeoutSec * 1000) : 300_000,
+          timeoutMs: Number.isFinite(timeoutSec) && timeoutSec >= 0 ? Math.round(timeoutSec * 1000) : 0,
         }),
       );
       setAcpMessage('外部 CLI 配置已保存。', 'is-ok');

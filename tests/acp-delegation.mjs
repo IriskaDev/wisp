@@ -48,6 +48,9 @@ import { spawn } from 'node:child_process';
 
 const mode = process.env.MOCK_ACP_MODE || 'http';
 const waitMs = Number(process.env.MOCK_ACP_WAIT_MS || '0');
+const hbCount = Number(process.env.MOCK_ACP_HEARTBEAT_COUNT || '0');
+const hbIntervalMs = Number(process.env.MOCK_ACP_HEARTBEAT_INTERVAL_MS || '0');
+const silentMs = Number(process.env.MOCK_ACP_SILENT_MS || '0');
 let buf = '';
 let sessionCounter = 0;
 let mcpServerSpec = null;
@@ -166,6 +169,22 @@ process.stdin.on('data', (chunk) => {
       void (async () => {
         if (waitMs > 0) {
           await new Promise((r) => setTimeout(r, waitMs));
+        }
+        if (hbCount > 0 && hbIntervalMs > 0) {
+          for (let h = 0; h < hbCount; h += 1) {
+            await new Promise((r) => setTimeout(r, hbIntervalMs));
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: msg.params.sessionId,
+                update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'thinking ' + h } },
+              },
+            });
+          }
+        }
+        if (silentMs > 0) {
+          await new Promise((r) => setTimeout(r, silentMs));
         }
         const allowRes = await askPerm({
           name: 'call_mcp_tool',
@@ -485,6 +504,53 @@ try {
     assert.strictEqual(haltedRes.ok, false);
     assert.strictEqual(haltedRes.errorCode, 'aborted');
     delete process.env.MOCK_ACP_WAIT_MS;
+
+    // Unlimited total timeout (timeoutMs: 0) with heartbeats survives beyond idleTimeoutMs
+    process.env.MOCK_ACP_HEARTBEAT_COUNT = '5';
+    process.env.MOCK_ACP_HEARTBEAT_INTERVAL_MS = '90';
+    let thoughtTicks = 0;
+    const hbRes = await mgr.runTask({
+      profileId: 'mock-http',
+      prompt: 'deep thinking task',
+      timeoutMs: 0,
+      idleTimeoutMs: 250,
+      onProgress: (ev) => {
+        if (ev.kind === 'thought') thoughtTicks += 1;
+      },
+    });
+    assert.strictEqual(hbRes.ok, true, hbRes.errorMessage);
+    assert.strictEqual(thoughtTicks, 5);
+    delete process.env.MOCK_ACP_HEARTBEAT_COUNT;
+    delete process.env.MOCK_ACP_HEARTBEAT_INTERVAL_MS;
+
+    // Unlimited total timeout (timeoutMs: 0) still terminates when completely silent past idleTimeoutMs
+    process.env.MOCK_ACP_SILENT_MS = '800';
+    const idleRes = await mgr.runTask({
+      profileId: 'mock-http',
+      prompt: 'hung task',
+      timeoutMs: 0,
+      idleTimeoutMs: 200,
+    });
+    assert.strictEqual(idleRes.ok, false);
+    assert.strictEqual(idleRes.errorCode, 'timeout');
+    assert.ok((idleRes.errorMessage || '').includes('空闲超时'), 'expected idle timeout message, got: ' + idleRes.errorMessage);
+    delete process.env.MOCK_ACP_SILENT_MS;
+
+    // Save timeoutMs: 0 and verify desktop projection accepts it
+    const savedZero = await rpcHandlers.get('acp.save')({
+      id: 'mock-http',
+      presetId: 'custom',
+      displayName: 'Mock HTTP ACP',
+      enabled: true,
+      command: process.execPath,
+      args: [mockAgentPath],
+      model: 'mock-pro',
+      thoughtLevel: 'xhigh',
+      timeoutMs: 0,
+    });
+    assert.strictEqual(savedZero.profile.timeoutMs, 0);
+    const projectedZero = projectAcpList(await rpcHandlers.get('acp.list')({}));
+    assert.ok(projectedZero.profiles.some((p) => p.id === 'mock-http' && p.timeoutMs === 0 && p.thoughtLevel === 'xhigh'));
     if (prevMode === undefined) delete process.env.MOCK_ACP_MODE;
     else process.env.MOCK_ACP_MODE = prevMode;
 

@@ -88,7 +88,10 @@ export interface AcpSaveInput {
   readonly timeoutMs?: number;
 }
 
-export const DEFAULT_ACP_TIMEOUT_MS = 300_000;
-export const MIN_ACP_TIMEOUT_MS = 30_000;
-export const MAX_ACP_TIMEOUT_MS = 1_800_000;
+export const DEFAULT_ACP_TIMEOUT_MS = 0;
+export const MIN_ACP_TIMEOUT_MS = 0;
+export const MAX_ACP_TIMEOUT_MS = 86_400_000;
+export const DEFAULT_ACP_IDLE_TIMEOUT_MS = 300_000;
+export const MIN_ACP_IDLE_TIMEOUT_MS = 30_000;
+export const MAX_ACP_IDLE_TIMEOUT_MS = 3_600_000;
 export const ACP_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;

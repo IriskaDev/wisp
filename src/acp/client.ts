@@ -28,11 +28,12 @@ import type {
 } from '@wisp/plugin-api';
 
 import { startEphemeralMcpServer, type EphemeralMcpServerHandle } from './ephemeral-mcp-server.js';
-import type {
-  AcpConfigOptionChoice,
-  AcpModelOption,
-  AcpProbedCapabilities,
-  AcpProfileRecord,
+import {
+  DEFAULT_ACP_IDLE_TIMEOUT_MS,
+  type AcpConfigOptionChoice,
+  type AcpModelOption,
+  type AcpProbedCapabilities,
+  type AcpProfileRecord,
 } from './types.js';
 
 const HOST_TOOL_DENY_LIST = new Set([
@@ -567,7 +568,8 @@ export interface RunAcpTaskOptions {
   readonly systemPromptAppend?: string;
   readonly tools?: readonly AcpTaskTool[];
   readonly mcpServerName?: string;
-  readonly timeoutMs?: number;
+  readonly timeoutMs?: number | null;
+  readonly idleTimeoutMs?: number | null;
   readonly signal?: AbortSignal;
   readonly tempRootDir: string;
   readonly bridgeScriptPath: string;
@@ -601,7 +603,20 @@ function resolveModelConfigValue(
 export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskResult> {
   const startedAtMs = Date.now();
   const profile = options.profile;
-  const timeoutMs = options.timeoutMs ?? profile.timeoutMs;
+  const totalTimeoutMs =
+    options.timeoutMs === null || options.timeoutMs === 0
+      ? 0
+      : typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? Math.round(options.timeoutMs)
+        : profile.timeoutMs > 0
+          ? profile.timeoutMs
+          : 0;
+  const idleTimeoutMs =
+    options.idleTimeoutMs === null || options.idleTimeoutMs === 0
+      ? 0
+      : typeof options.idleTimeoutMs === 'number' && Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
+        ? Math.round(options.idleTimeoutMs)
+        : DEFAULT_ACP_IDLE_TIMEOUT_MS;
   const serverName = (options.mcpServerName ?? `wisp_${randomBytes(4).toString('hex')}`).replace(
     /[^a-zA-Z0-9_-]/g,
     '_',
@@ -629,10 +644,36 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
   let assistantText = '';
   let abortedBySignal = false;
   let timedOut = false;
+  let timedOutKind: 'total' | 'idle' | null = null;
+  let idleTimer: NodeJS.Timeout | null = null;
 
   const abortController = new AbortController();
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const armIdleTimer = (): void => {
+    if (idleTimeoutMs <= 0 || abortController.signal.aborted) return;
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      timedOut = true;
+      timedOutKind = 'idle';
+      abortController.abort('idle_timeout');
+      if (sessionId && rpc) {
+        rpc.notify('session/cancel', { sessionId });
+      }
+      rpc?.close();
+      if (child) {
+        void terminateProcessTree(child);
+      }
+    }, idleTimeoutMs);
+  };
   const onExternalAbort = (): void => {
     abortedBySignal = true;
+    clearIdleTimer();
     abortController.abort('caller_aborted');
     if (sessionId && rpc) {
       rpc.notify('session/cancel', { sessionId });
@@ -644,17 +685,20 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
   options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   const timeoutTimer =
-    timeoutMs > 0
+    totalTimeoutMs > 0
       ? setTimeout(() => {
           timedOut = true;
+          timedOutKind = 'total';
+          clearIdleTimer();
           abortController.abort('timeout');
           if (sessionId && rpc) {
             rpc.notify('session/cancel', { sessionId });
           }
+          rpc?.close();
           if (child) {
             void terminateProcessTree(child);
           }
-        }, timeoutMs)
+        }, totalTimeoutMs)
       : null;
 
   try {
@@ -666,6 +710,7 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
         tools,
         signal: abortController.signal,
         onToolEvent: (ev) => {
+          armIdleTimer();
           options.onProgress?.({
             kind: ev.kind === 'call' ? 'tool_call' : 'tool_result',
             toolName: ev.toolName,
@@ -680,6 +725,7 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
 
     rpc = new AcpJsonRpcConnection(child, {
       onRequest: (method, _id, params) => {
+        armIdleTimer();
         if (method === 'session/request_permission') {
           const p = asRecord(params);
           const allowed = isPermissionAllowed(p?.['toolCall'], serverName, allowedTools);
@@ -694,6 +740,7 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
       },
       onNotification: (method, params) => {
         if (method !== 'session/update') return;
+        armIdleTimer();
         const p = asRecord(params);
         const u = asRecord(p?.['update']);
         if (!u) return;
@@ -724,7 +771,7 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
       },
     });
 
-    const handshakeTimeout = Math.min(30_000, Math.max(10_000, timeoutMs));
+    const handshakeTimeout = totalTimeoutMs > 0 ? Math.min(30_000, Math.max(10_000, totalTimeoutMs)) : 30_000;
     const initRes = await rpc.request(
       'initialize',
       {
@@ -818,14 +865,16 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
         ? `[System Instructions]\n${options.systemPromptAppend}\n\n${options.prompt}`
         : options.prompt;
 
+    armIdleTimer();
     const promptRes = await rpc.request(
       'session/prompt',
       {
         sessionId,
         prompt: [{ type: 'text', text: effectivePrompt }],
       },
-      timeoutMs,
+      totalTimeoutMs,
     );
+    clearIdleTimer();
     const pRec = asRecord(promptRes);
     const stopReason = typeof pRec?.['stopReason'] === 'string' ? pRec['stopReason'] : null;
 
@@ -844,6 +893,14 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
       : timedOut
         ? 'timeout'
         : 'acp_error';
+    const errorMessage =
+      timedOut && timedOutKind === 'idle'
+        ? `ACP 代理空闲超时：连续 ${Math.round(idleTimeoutMs / 1000)}s 无任何思考/文本/工具活动`
+        : timedOut && timedOutKind === 'total'
+          ? `ACP 代理达到总时长上限（${Math.round(totalTimeoutMs / 1000)}s）`
+          : err instanceof Error
+            ? err.message
+            : String(err);
     return {
       ok: false,
       profileId: profile.id,
@@ -852,10 +909,11 @@ export async function runAcpTask(options: RunAcpTaskOptions): Promise<AcpTaskRes
       toolCallsCount: mcpServer?.getToolCallsCount() ?? 0,
       durationMs: Date.now() - startedAtMs,
       errorCode,
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage,
     };
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
+    clearIdleTimer();
     options.signal?.removeEventListener('abort', onExternalAbort);
     if (sessionId && rpc && !abortedBySignal && !timedOut) {
       await rpc.request('session/close', { sessionId }, 3_000).catch(() => {});
